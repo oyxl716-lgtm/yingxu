@@ -55,9 +55,8 @@
     },
     "publish": [
       {
-        "provider": "github",
-        "owner": "oyxl716-lgtm",
-        "repo": "yingxu"
+        "provider": "generic",
+        "url": "https://github.com/oyxl716-lgtm/yingxu/releases/latest/download"
       }
     ],
     "nsis": {

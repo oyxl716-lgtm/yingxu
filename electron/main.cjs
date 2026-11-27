@@ -269,13 +269,23 @@ const calls={
     }
     setUpdateState({status:'checking',progress:0,message:'正在连接 GitHub 检查最新版本…'});
     try{
-      const res=await fetch('https://api.github.com/repos/oyxl716-lgtm/yingxu/releases/latest',{headers:{'User-Agent':'yingxu-desktop'},signal:AbortSignal.timeout(12000)});
-      if(res.status===404)return setUpdateState({status:'latest',latestVersion:app.getVersion(),manualOnly:true,message:`GitHub 仓库暂无已发布 Release，当前 v${app.getVersion()} 已是最新。`});
-      if(!res.ok)throw new Error(`HTTP ${res.status}`);
-      const data=await res.json();
-      const latest=String(data.tag_name||'').replace(/^v/i,'');
+      const ymlRes=await fetch('https://github.com/oyxl716-lgtm/yingxu/releases/latest/download/latest.yml',{headers:{'User-Agent':'yingxu-desktop'},signal:AbortSignal.timeout(12000)});
+      let latest='',releaseUrl=UPDATE_REPO;
+      if(ymlRes.ok){
+        const text=await ymlRes.text();
+        latest=/^version:\s*([^\s#]+)/m.exec(text)?.[1]?.replace(/^v/i,'')||'';
+        if(latest)releaseUrl=`https://github.com/oyxl716-lgtm/yingxu/releases/tag/v${latest}`;
+      }else if(ymlRes.status===404){
+        const tagRes=await fetch('https://github.com/oyxl716-lgtm/yingxu/releases/latest',{headers:{'User-Agent':'yingxu-desktop'},redirect:'manual',signal:AbortSignal.timeout(12000)});
+        const loc=tagRes.headers.get('location')||'';
+        const match=/\/releases\/tag\/v?([^/?#]+)/i.exec(loc);
+        if(match){latest=match[1];releaseUrl=loc.startsWith('http')?loc:`https://github.com${loc}`;}
+        else if(tagRes.status===200||tagRes.status===404){
+          return setUpdateState({status:'latest',latestVersion:app.getVersion(),manualOnly:true,message:`GitHub 仓库暂无已发布版本，当前 v${app.getVersion()} 已是最新。`});
+        }else throw new Error(`HTTP ${tagRes.status}`);
+      }else throw new Error(`HTTP ${ymlRes.status}`);
       if(latest&&compareVersions(latest,app.getVersion())>0){
-        return setUpdateState({status:'available',latestVersion:latest,manualOnly:true,releaseUrl:data.html_url||UPDATE_REPO,message:`发现新版本 v${latest}，点击打开 GitHub 下载新版安装包。`});
+        return setUpdateState({status:'available',latestVersion:latest,manualOnly:true,releaseUrl,message:`发现新版本 v${latest}，点击打开 GitHub 下载新版安装包。`});
       }
       return setUpdateState({status:'latest',latestVersion:latest||app.getVersion(),manualOnly:true,message:`当前 v${app.getVersion()} 已是最新版本。`});
     }catch(err){
