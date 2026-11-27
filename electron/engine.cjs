@@ -72,13 +72,15 @@ async function readScript(file) {
   text=text.trim().slice(0,200000);
   return {path:file,name:path.basename(file),text};
 }
-async function poster(source,start,cacheDir,signal) {
+async function poster(source,start,cacheDir,signal,width=960) {
   await fs.mkdir(cacheDir,{recursive:true});
-  const key=crypto.createHash('sha1').update(`${source.path}:${source.size}:${source.mtimeMs||0}:${start}`).digest('hex');
+  const w=Math.max(160,Math.min(1920,Math.round(Number(width)||960)));
+  const suffix=w===960?'':`:w${w}`;
+  const key=crypto.createHash('sha1').update(`${source.path}:${source.size}:${source.mtimeMs||0}:${start}${suffix}`).digest('hex');
   const file=path.join(cacheDir,`${key}.jpg`);
   try {await fs.access(file);return file;}catch{}
   await run(findTool('ffmpeg'),['-hide_banner','-loglevel','error','-y','-ss',String(Math.min(start,source.duration-.05)),
-    '-i',source.path,'-frames:v','1','-vf','scale=960:-2','-q:v','3',file],{timeout:20000,signal});
+    '-i',source.path,'-frames:v','1','-vf',`scale=${w}:-2`,'-q:v',w<=480?'4':'3',file],{timeout:20000,signal});
   return file;
 }
 async function waveform(file) {

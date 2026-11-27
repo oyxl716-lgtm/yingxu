@@ -22,8 +22,75 @@ function python(){
   for(const p of candidates.filter(Boolean))if(spawnSync(p,['--version'],{windowsHide:true,timeout:5000}).status===0)return p;
   throw new Error('未找到 Python，请安装 Python 或配置 YINGXU_PYTHON。');
 }
+let sheetProc=null,sheetWaiters=new Map(),sheetQueue=Promise.resolve(),sheetIdleTimer=null,sheetBuf='',stdioUnsupported=false;
+function closeSheetWorker(){
+  clearTimeout(sheetIdleTimer);sheetIdleTimer=null;
+  if(sheetProc){try{sheetProc.kill();}catch{}sheetProc=null;}
+  for(const {reject} of sheetWaiters.values())reject(new Error('拼图进程已关闭'));
+  sheetWaiters.clear();sheetBuf='';
+}
+async function ensureSheetProc(){
+  if(sheetProc&&sheetProc.exitCode===null&&!sheetProc.killed)return sheetProc;
+  const exe=bundledWorker();
+  let command=exe,args=['--stdio'];
+  if(!command){
+    const script=path.join(os.tmpdir(),'yingxu-sheet-worker.py');
+    await fs.writeFile(script,await fs.readFile(path.join(__dirname,'../workers/media_worker.py')));
+    command=python();args=[script,'--stdio'];
+  }
+  const proc=spawn(command,args,{windowsHide:true,
+    env:{...process.env,PYTHONIOENCODING:'utf-8',PYTHONUTF8:'1',PYTHONUNBUFFERED:'1'}});
+  sheetProc=proc;sheetBuf='';
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data',data=>{
+    sheetBuf+=data.toString('utf8');let idx;
+    while((idx=sheetBuf.indexOf('\n'))>=0){
+      const line=sheetBuf.slice(0,idx).trim();sheetBuf=sheetBuf.slice(idx+1);
+      if(!line)continue;
+      try{
+        const msg=JSON.parse(line);
+        const w=sheetWaiters.get(msg.id);
+        if(w){sheetWaiters.delete(msg.id);if(msg.error)w.reject(new Error(msg.error));else w.resolve(msg.result);}
+      }catch{}
+    }
+  });
+  proc.on('close',()=>{
+    if(sheetProc===proc)sheetProc=null;
+    for(const {reject} of sheetWaiters.values())reject(new Error('SHEET_STDIO_CLOSED'));
+    sheetWaiters.clear();
+  });
+  return proc;
+}
+function runSheetDaemon(request,signal){
+  const run=async()=>{
+    if(signal?.aborted)throw new Error('已取消任务');
+    clearTimeout(sheetIdleTimer);
+    const proc=await ensureSheetProc();
+    const id=crypto.randomUUID();
+    return await new Promise((resolve,reject)=>{
+      const onAbort=()=>{sheetWaiters.delete(id);reject(new Error('已取消任务'));};
+      signal?.addEventListener('abort',onAbort,{once:true});
+      sheetWaiters.set(id,{
+        resolve:val=>{signal?.removeEventListener('abort',onAbort);sheetIdleTimer=setTimeout(closeSheetWorker,25000);resolve(val);},
+        reject:err=>{signal?.removeEventListener('abort',onAbort);reject(err);},
+      });
+      proc.stdin.write(JSON.stringify({...request,id})+'\n');
+    });
+  };
+  const next=sheetQueue.then(run,run);
+  sheetQueue=next.catch(()=>{});
+  return next;
+}
 async function worker(request,{signal,onProgress=()=>{}}={}){
   if(signal?.aborted)throw new Error('已取消任务');
+  if(request?.action==='sheet'&&!stdioUnsupported){
+    try{return await runSheetDaemon(request,signal);}
+    catch(error){
+      if(signal?.aborted||error.message==='已取消任务')throw error;
+      if(error.message==='SHEET_STDIO_CLOSED'){stdioUnsupported=true;closeSheetWorker();}
+      else throw error;
+    }
+  }
   const work=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-worker-'));
   const file=path.join(work,'request.json');await fs.writeFile(file,JSON.stringify(request),'utf8');
   try{
@@ -380,14 +447,16 @@ function endpoint(base){
 }
 async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,onRateLimit}={}){
   if(!config.baseUrl||!config.model)throw new Error('请先填写模型服务地址和模型名称。');
-  for(let attempt=0;attempt<2;attempt++){
+  const retryStatuses=new Set([408,429,500,502,503,504,520,521,522,523,524]);
+  const backoffs=[1500,4000,8000];
+  for(let attempt=0;attempt<4;attempt++){
     signal?.throwIfAborted();
     try{
       const abort=AbortSignal.any([signal||new AbortController().signal,AbortSignal.timeout(150000)]);
       const response=await fetchImpl(endpoint(config.baseUrl),{method:'POST',redirect:'error',signal:abort,
         headers:{'Content-Type':'application/json',...(config.apiKey?{Authorization:`Bearer ${config.apiKey}`}:{})},
         body:JSON.stringify({model:config.model,messages,temperature:.1,max_tokens:maxTokens})});
-      if(!response.ok){const error=new Error(`模型服务返回 ${response.status}，请检查地址、模型名和密钥。`);error.retryable=[429,502,503,504].includes(response.status);
+      if(!response.ok){const error=new Error(`模型服务返回 ${response.status}，请检查地址、模型名和密钥。`);error.retryable=retryStatuses.has(response.status);
         if(response.status===429){onRateLimit?.();const after=response.headers?.get('retry-after');const seconds=Number(after);error.retryMs=Number.isFinite(seconds)&&seconds>0?Math.min(30000,seconds*1000):3000;}
         throw error;}
       let data;try{data=await response.json();}catch{throw new Error('模型服务没有返回 JSON，请检查是否填写了 API 地址。');}
@@ -396,8 +465,8 @@ async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,onRat
     }catch(error){
       if(signal?.aborted)throw error;
       const retryable=error.retryable||error.name==='TimeoutError'||error.name==='TypeError';
-      if(attempt||!retryable)throw error;
-      await require('node:timers/promises').setTimeout(error.retryMs||1000,undefined,{signal});
+      if(attempt>=3||!retryable)throw error;
+      await require('node:timers/promises').setTimeout(error.retryMs||backoffs[attempt]||4000,undefined,{signal});
     }
   }
 }
@@ -431,4 +500,4 @@ async function registerDraft(folder,registry){
   if(typeof data.draft_ids==='number')data.draft_ids++;
   const temp=registry+'.yingxu.tmp';await fs.writeFile(temp,JSON.stringify(data));await fs.rename(temp,registry);
 }
-module.exports={ASR_VERSION,python,worker,transcribeWorker,fingerprint,transcribe,cleanTranscript,rank,alignNarration,matchProject,connectTransitions,autoTimeline,locateScenes,recoverCandidates,buildTimeline,endpoint,chat,reviewCandidates,registerDraft};
+module.exports={ASR_VERSION,python,worker,closeSheetWorker,transcribeWorker,fingerprint,transcribe,cleanTranscript,rank,alignNarration,matchProject,connectTransitions,autoTimeline,locateScenes,recoverCandidates,buildTimeline,endpoint,chat,reviewCandidates,registerDraft};

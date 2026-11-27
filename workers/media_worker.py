@@ -229,9 +229,22 @@ def draft(req):
         raise
 
 if __name__=='__main__':
-    try:
-        request=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8-sig'))
-        result={'status':status,'asr':transcribe,'download_model':download_model,'draft':draft,'scenes':scenes,'sheet':sheet}[request['action']](request)
-        emit('result',result=result)
-    except Exception as exc:
-        emit('error',error=str(exc));sys.exit(1)
+    if len(sys.argv)>=2 and sys.argv[1]=='--stdio':
+        for line in sys.stdin:
+            line=line.strip()
+            if not line:continue
+            req_id=None
+            try:
+                request=json.loads(line)
+                req_id=request.get('id')
+                res={'status':status,'asr':transcribe,'download_model':download_model,'draft':draft,'scenes':scenes,'sheet':sheet}[request['action']](request)
+                print(json.dumps({'id':req_id,'result':res},ensure_ascii=False),flush=True)
+            except Exception as exc:
+                print(json.dumps({'id':req_id,'error':str(exc)},ensure_ascii=False),flush=True)
+    else:
+        try:
+            request=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8-sig'))
+            result={'status':status,'asr':transcribe,'download_model':download_model,'draft':draft,'scenes':scenes,'sheet':sheet}[request['action']](request)
+            emit('result',result=result)
+        except Exception as exc:
+            emit('error',error=str(exc));sys.exit(1)

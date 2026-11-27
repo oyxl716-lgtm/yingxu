@@ -1,0 +1,221 @@
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs/promises');
+const os=require('node:os');
+const path=require('node:path');
+
+const {promptStore}=require('../electron/prompt-presets.cjs');
+const {ttsService,extractNarrationChunks,atempoFilters}=require('../electron/tts-service.cjs');
+const {isGoogleOfficial,stripFences,applyTemplatePlaceholders,generateScript}=require('../electron/script-writer.cjs');
+const {concurrent}=require('../electron/concurrent.cjs');
+const automation=require('../electron/automation.cjs');
+
+test('promptStore stores only user prompts with save, select, and delete',async()=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-prompts-'));
+  try{
+    const store=promptStore(path.join(dir,'prompt-presets.json'));
+    const initial=await store.list();
+    assert.deepEqual(initial,{selectedId:'',wordCount:'1800-2500',customWordCount:1800,presets:[]});
+    const prefs=await store.savePreferences({wordCount:'custom',customWordCount:2200});
+    assert.equal(prefs.wordCount,'custom');
+    assert.equal(prefs.customWordCount,2200);
+
+    await assert.rejects(()=>store.save({name:'',content:'abc'}),/名称/);
+    await assert.rejects(()=>store.save({name:'风格A',content:''}),/内容/);
+
+    const s1=await store.save({name:'年代剧风格',content:'大白话带点毒舌。'});
+    assert.equal(s1.presets.length,1);
+    const id1=s1.selectedId;
+
+    const s2=await store.save({name:'悬疑风格',content:'开头抛暗钩。'});
+    assert.equal(s2.presets.length,2);
+    assert.notEqual(s2.selectedId,id1);
+
+    await store.select(id1);
+    const updated=await store.save({id:id1,name:'年代剧风格v2',content:'补充前因后果。'});
+    assert.equal(updated.presets.find(p=>p.id===id1).name,'年代剧风格v2');
+
+    const afterDelete=await store.remove(id1);
+    assert.equal(afterDelete.presets.length,1);
+    assert.equal(afterDelete.selectedId,afterDelete.presets[0].id);
+  }finally{
+    await fs.rm(dir,{recursive:true,force:true});
+  }
+});
+
+test('extractNarrationChunks skips 原画 dialogue lines and splits long narration safely',()=>{
+  const script=`原画：
+
+蒋经国：“父亲，前线来电。岸英在那边出事了。”
+
+蒋介石：“他把自己的儿子也送过去了。”
+
+前线形势十分紧张，条件也异常艰苦。岸英跟随部队到了那里，最终未能平安归来。
+
+原画：
+
+岸英：“请您转告我父亲，我一定不给他丢脸。”
+
+周总理很快主持召开工作会议，统筹各方力量，全力做好前线保障。`;
+
+  const chunks=extractNarrationChunks(script,40);
+  assert.ok(chunks.length>=2);
+  const joined=chunks.join('');
+  assert.ok(!joined.includes('蒋经国'));
+  assert.ok(!joined.includes('请您转告我父亲'));
+  assert.ok(joined.includes('前线形势十分紧张'));
+  assert.ok(joined.includes('周总理很快主持召开工作会议'));
+  assert.ok(chunks.every(c=>c.length<=40));
+});
+
+test('atempoFilters handles speed clamping cleanly',()=>{
+  assert.deepEqual(atempoFilters(1.0),[]);
+  assert.deepEqual(atempoFilters(1.25),['atempo=1.250']);
+  assert.deepEqual(atempoFilters(0.5),['atempo=0.500']);
+});
+
+test('ttsService persists reference voices and skips original dialogue on synthesizeVoiceover',async()=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-tts-test-'));
+  try{
+    const refFile=path.join(dir,'ref.wav');
+    await fs.writeFile(refFile,Buffer.from('RIFF0000WAVE'));
+    const calls=[];
+    const fakeEngine={
+      run:async(_cmd,args)=>{
+        const out=args[args.length-1];
+        await fs.writeFile(out,Buffer.from('RIFF_MERGED'));
+        return Buffer.alloc(0);
+      },
+    };
+    const fakeFetch=async(url,init={})=>{
+      if(url.endsWith('/health')){
+        return {ok:true,json:async()=>({status:'ok',model:'IndexTTS-1.5',device:'cuda:0',busy:false})};
+      }
+      if(url.endsWith('/tts')){
+        calls.push(init.body.get('text'));
+        return {ok:true,arrayBuffer:async()=>Uint8Array.from([82,73,70,70]).buffer};
+      }
+      throw new Error('unexpected url '+url);
+    };
+    const service=ttsService({userDataDir:dir,ffmpegPath:()=>'ffmpeg',engine:fakeEngine,fetchImpl:fakeFetch});
+    const state=await service.addPreset({name:'剧情男声',sourceFile:refFile});
+    assert.equal(state.presets[0].name,'剧情男声');
+    assert.ok(state.presets[0].audioPath.startsWith(path.join(dir,'voice-prompts')));
+
+    const out=await service.synthesizeVoiceover({
+      scriptText:'原画：\n\n甲：“这句不能配音。”\n\n旁白第一句在这里。\n\n旁白第二句在这里。',
+      presetId:state.presets[0].id,
+      autoStart:false,
+    });
+    assert.deepEqual(calls,['旁白第一句在这里。','旁白第二句在这里。']);
+    assert.equal(out.chunks,2);
+    assert.ok(out.path.endsWith('.wav'));
+
+    await service.removePreset(state.presets[0].id);
+    const after=await service.readState();
+    assert.equal(after.presets.some(p=>p.id===state.presets[0].id),false);
+  }finally{
+    await fs.rm(dir,{recursive:true,force:true});
+  }
+});
+
+test('ttsService skips per-chunk ffmpeg re-encode when wav is already 24kHz mono 16-bit PCM',async()=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-tts-fastwav-'));
+  try{
+    const refFile=path.join(dir,'ref.wav');
+    await fs.writeFile(refFile,Buffer.from('RIFF0000WAVE'));
+    const valid24k=Buffer.alloc(48);
+    valid24k.write('RIFF',0,'ascii');valid24k.writeUInt32LE(40,4);valid24k.write('WAVE',8,'ascii');
+    valid24k.write('fmt ',12,'ascii');valid24k.writeUInt32LE(16,16);valid24k.writeUInt16LE(1,20);
+    valid24k.writeUInt16LE(1,22);valid24k.writeUInt32LE(24000,24);valid24k.writeUInt32LE(48000,28);
+    valid24k.writeUInt16LE(2,32);valid24k.writeUInt16LE(16,34);valid24k.write('data',36,'ascii');valid24k.writeUInt32LE(4,40);
+
+    const ffmpegCalls=[];
+    const fakeEngine={
+      run:async(_cmd,args)=>{
+        ffmpegCalls.push(args);
+        await fs.writeFile(args[args.length-1],valid24k);
+        return Buffer.alloc(0);
+      },
+    };
+    const fakeFetch=async(url)=>{
+      if(url.endsWith('/health'))return {ok:true,json:async()=>({status:'ok',model:'IndexTTS-1.5',busy:false})};
+      if(url.endsWith('/tts'))return {ok:true,arrayBuffer:async()=>valid24k.buffer};
+      throw new Error('unexpected url '+url);
+    };
+    const service=ttsService({userDataDir:dir,ffmpegPath:()=>'ffmpeg',engine:fakeEngine,fetchImpl:fakeFetch});
+    const state=await service.addPreset({name:'测试音色',sourceFile:refFile});
+    await service.synthesizeVoiceover({scriptText:'第一段旁白在这里。\n\n第二段旁白在这里。',presetId:state.presets[0].id,autoStart:false});
+    // Only gap.wav + single final concat pass (no per-chunk normalization runs).
+    assert.equal(ffmpegCalls.length,2);
+  }finally{
+    await fs.rm(dir,{recursive:true,force:true});
+  }
+});
+
+test('concurrent supports 4 parallel lanes and automation.chat retries transient 500/524 relay errors',async()=>{
+  let active=0,peak=0;
+  const out=await concurrent([0,1,2,3,4,5,6,7],async v=>{
+    active++;peak=Math.max(peak,active);
+    await new Promise(r=>setTimeout(r,15));
+    active--;return v+1;
+  },{state:{limit:4},maxWorkers:4});
+  assert.equal(peak,4);
+  assert.deepEqual(out,[1,2,3,4,5,6,7,8]);
+
+  let tries=0;
+  const reply=await automation.chat({baseUrl:'https://example.invalid/v1',model:'test'},[{role:'user',content:'hi'}],{
+    fetchImpl:async()=>{
+      tries++;
+      if(tries===1)return {ok:false,status:500,headers:{get:()=>null}};
+      if(tries===2)return {ok:false,status:524,headers:{get:()=>null}};
+      return {ok:true,json:async()=>({choices:[{message:{content:'ok'}}]})};
+    },
+  });
+  assert.equal(reply,'ok');
+  assert.equal(tries,3);
+});
+
+test('scriptWriter formats placeholders, cleans fences, and handles OpenAI frames flow',async()=>{
+  assert.equal(isGoogleOfficial('https://generativelanguage.googleapis.com/v1beta/openai'),true);
+  assert.equal(isGoogleOfficial('https://api.openlux.ai/v1'),false);
+  assert.equal(stripFences('```text\n原画：\n\n甲：“你好”\n```'),'原画：\n\n甲：“你好”');
+
+  const prompt=applyTemplatePlaceholders('风格：紧凑。\n材料：${subtitle_content}',{subtitles:'[00:10] 甲：开始行动',dramaName:'测试片',wordCount:'1800-2500'});
+  assert.ok(prompt.includes('[00:10] 甲：开始行动'));
+  assert.ok(prompt.includes('1800-2500 字'));
+  assert.ok(prompt.includes('原画：'));
+  assert.ok(!prompt.includes('${subtitle_content}'));
+
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-writer-'));
+  try{
+    const fakePoster=path.join(dir,'frame.jpg');
+    await fs.writeFile(fakePoster,Buffer.from([0xff,0xd8,0xff,0xd9]));
+    // Mock engine.poster dynamically on the cached module for deterministic offline testing.
+    const engine=require('../electron/engine.cjs');
+    const origPoster=engine.poster;
+    engine.poster=async()=>fakePoster;
+    try{
+      let chatCalls=0;
+      const res=await generateScript({
+        source:{path:path.join(dir,'movie.mp4'),name:'movie.mp4',duration:120,size:1000,hasAudio:true},
+        analysis:{segments:[{start:5,end:8,text:'走吧。'}]},
+        config:{baseUrl:'https://api.openlux.ai/v1',model:'gemini-3-flash-preview',apiKey:'sk-test'},
+        userPrompt:'写一段紧凑解说',
+        cacheDir:dir,
+        workerImpl:async({output})=>{await fs.writeFile(output,Buffer.from([0xff,0xd8,0xff,0xd9]));},
+        chatImpl:async()=>{
+          chatCalls++;
+          return chatCalls===1?'第1部分剧情记录':'```\n原画：\n\n角色：“走吧。”\n\n他们立刻出发。```';
+        },
+      });
+      assert.equal(res.mode,'openai-frames');
+      assert.equal(chatCalls,2);
+      assert.ok(res.text.startsWith('原画：'));
+    }finally{
+      engine.poster=origPoster;
+    }
+  }finally{
+    await fs.rm(dir,{recursive:true,force:true});
+  }
+});

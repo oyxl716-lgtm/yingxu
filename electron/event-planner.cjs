@@ -175,8 +175,9 @@ async function verifyGroup(project,group,starts,config,cacheDir,options){
 }
 async function planRows(project,rows,config,cacheDir,{signal,onProgress=()=>{},concurrency=2}={}){
   await fs.mkdir(cacheDir,{recursive:true});
-  const state={limit:Math.max(1,Math.min(2,concurrency))};let slowed=false;
-  const onRateLimit=()=>{state.limit=1;slowed=true;onProgress({progress:progress(),label:'模型限流，已改为单路处理并等待重试'});};
+  const initialLimit=Math.max(1,Math.min(6,Number(concurrency)||2));
+  const state={limit:initialLimit};let slowed=false;
+  const onRateLimit=()=>{state.limit=Math.max(1,Math.floor(state.limit/2));slowed=true;onProgress({progress:progress(),label:`模型限流，已降至 ${state.limit} 路并等待重试`});};
   let located=0,completed=0;const groups=groupRows(rows),progress=()=>.23+.08*located/Math.max(1,groups.length)+.56*completed/Math.max(1,groups.length);
   onProgress({progress:.20,label:'按文案整理剧情段落，准备复用原片切镜信息'});
   const references=await sourceReferences(project,config,cacheDir,{signal,onProgress});
@@ -216,7 +217,7 @@ async function planRows(project,rows,config,cacheDir,{signal,onProgress=()=>{},c
     const options={signal:taskSignal,onRateLimit};let results=group.saved;
     if(results)cached++;
     else{
-      onProgress({progress:progress(),label:`查看剧情段落 ${group.id+1} 的相关画面 · ${state.limit===2?'最多两路并行':'单路'}`});
+      onProgress({progress:progress(),label:`查看剧情段落 ${group.id+1} 的相关画面 · ${state.limit>1?`最多 ${state.limit} 路并行`:'单路'}`});
       let ranges=group.ranges;
       if(!ranges.length){
         ranges=group.rows.flatMap(row=>row.candidates.slice(0,2).map(candidate=>({start:Math.max(0,candidate.start-12),end:Math.min(project.source.duration,candidate.start+45)}))).filter((range,i,all)=>all.findIndex(other=>Math.abs(other.start-range.start)<10)===i).slice(0,2);
@@ -254,7 +255,7 @@ async function planRows(project,rows,config,cacheDir,{signal,onProgress=()=>{},c
       row.candidates=[{start:item.start,end:Math.min(project.source.duration,item.start+length),score:0,method:'semantic',text:item.reason}];
       row.selected=0;row.review={index:item.accepted?0:-1,reason:item.reason};
     });
-    completed++;onProgress({progress:progress(),label:`剧情画面匹配 ${completed} / ${groups.length}${cached?` · 复用 ${cached} 组`:''}${slowed?' · 单路':' · 最多两路并行'}`});
+    completed++;onProgress({progress:progress(),label:`剧情画面匹配 ${completed} / ${groups.length}${cached?` · 复用 ${cached} 组`:''}${slowed?` · 已降速(${state.limit}路)`:` · 最多 ${state.limit} 路并行`}`});
   },{signal,state});
   return {modelReviewed:rows.length,groups:groups.length,cachedGroups:cached,recovered,concurrency:state.limit,fullIndexRequired:false};
 }

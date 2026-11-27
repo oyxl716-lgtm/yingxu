@@ -11,12 +11,11 @@ function sceneRecords(value,batch){
 }
 async function contact(project,frames,cacheDir,options={}){
   const a=require('./automation.cjs');
-  const images=[];
-  for(const frame of frames){
-    options.signal?.throwIfAborted();
-    const file=await engine.poster(project.source,frame.time,cacheDir,options.signal);
-    images.push({path:file,label:frame.label});
-  }
+  const {concurrent}=require('./concurrent.cjs');
+  const images=await concurrent(frames,async(frame,_i,taskSignal)=>{
+    const file=await engine.poster(project.source,frame.time,cacheDir,taskSignal,480);
+    return {path:file,label:frame.label};
+  },{signal:options.signal,state:{limit:6},maxWorkers:6});
   const key=crypto.createHash('sha256').update(JSON.stringify(images)).digest('hex');
   const output=path.join(cacheDir,`sheet-${key}.jpg`);
   try{await fs.access(output);}catch{await a.worker({action:'sheet',frames:images,output},{signal:options.signal});}

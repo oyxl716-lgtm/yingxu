@@ -3,24 +3,26 @@ import {createRoot} from 'react-dom/client';
 import {Clapperboard,Film,FolderOpen,Save,ArrowUpRight,Plus,Play,Pause,ChevronLeft,ChevronRight,
   Volume2,VolumeX,Music2,FileText,SlidersHorizontal,Settings2,Layers3,Scissors,Check,CheckCircle2,
   X,ArrowUp,ArrowDown,Trash2,FolderInput,Monitor,Smartphone,LoaderCircle,Minus,Keyboard,AlertCircle,
-  PanelLeftClose,Expand,RotateCcw,ArrowRight,ChevronDown,FilePlus2,ScanLine,AudioLines,Folder,Clock3} from 'lucide-react';
+  PanelLeftClose,Expand,RotateCcw,ArrowRight,ChevronDown,FilePlus2,ScanLine,AudioLines,Folder,Clock3,Sparkles,Mic} from 'lucide-react';
 import './style.css';
 import ToolsPanel from './ToolsPanel';
 import Timeline from './Timeline.jsx';
 import RecentProjects from './RecentProjects.jsx';
+import InspirationAgent from './InspirationAgent.jsx';
+import VoiceStudio from './VoiceStudio.jsx';
 import {editTimeline} from './timeline.mjs';
 import {audioPlan} from '../shared/audio-plan.mjs';
 
 const native=Boolean(window.yingxu);
 const api=async(name,...args)=>{
   if(native){const result=await window.yingxu.call(name,...args);if(!result.ok)throw new Error(result.error);return result.value;}
-  if(name==='environment')return {ffmpeg:true,version:'0.6.0',preview:true};
+  if(name==='environment')return {ffmpeg:true,version:'0.6.1',preview:true};
   if(name==='demo')return fetch('/demo.json').then(r=>{if(!r.ok)throw new Error('示例素材暂不可用，请在桌面版导入素材。');return r.json();});
   if(name==='newProject')return {format:'yingxu-project',version:1,id:crypto.randomUUID(),name:'未命名项目',clips:[],settings:{ratio:'16:9',blackBar:true,barHeight:180,audio:'source'}};
   if(name==='toolsStatus')return {asr:true,draft:true,models:['tiny','small','large-v3'],preview:true};
   if(name==='getModelSettings')return {baseUrl:'',model:'',hasKey:false};
   if(name==='recentProjects')return [];
-  if(name==='getUpdateState')return {status:'idle',currentVersion:'0.6.0',latestVersion:'',progress:0,message:''};
+  if(name==='getUpdateState')return {status:'idle',currentVersion:'0.6.1',latestVersion:'',progress:0,message:''};
   throw new Error('请在映序桌面程序中使用此功能。');
 };
 const time=(seconds=0,precise=false)=>{
@@ -39,7 +41,10 @@ function App(){
   const [dirty,setDirty]=useState(false),[savedPath,setSavedPath]=useState(null),[savedAt,setSavedAt]=useState(null);
   const [modal,setModal]=useState(null),[assetFilter,setAssetFilter]=useState('all'),[zoom,setZoom]=useState(1),[exportState,setExportState]=useState(null);
   const [toolJob,setToolJob]=useState(null),[toolTab,setToolTab]=useState('recognition');
-  const [updateState,setUpdateState]=useState({status:'idle',currentVersion:'0.6.0',latestVersion:'',progress:0,message:''});
+  const [workspace,setWorkspace]=useState('editor');
+  const [resetSeq,setResetSeq]=useState(0);
+  const agentDraftRef=useRef('');
+  const [updateState,setUpdateState]=useState({status:'idle',currentVersion:'0.6.1',latestVersion:'',progress:0,message:''});
   const [rename,setRename]=useState(false),[isVoicePlaying,setIsVoicePlaying]=useState(false);
   const [exportMenu,setExportMenu]=useState(false);
   const history=useRef({undo:[],redo:[]}),[historyTick,setHistoryTick]=useState(0),[replaceClipId,setReplaceClipId]=useState(null);
@@ -50,7 +55,7 @@ function App(){
   const soundPlan=project?audioPlan(project):[];
   const timelineTime=mode==='timeline'&&playing&&voiceMode?Math.min(total,voiceTime):(clip?Math.min(total,Math.max(offset,offset+sourceTime-clip.start)):0);
   projectRef.current=project;selectedRef.current=selected;modeRef.current=mode;
-  const notice=useCallback((text,type='info')=>{clearTimeout(toastTimer.current);setToast({text,type});toastTimer.current=setTimeout(()=>setToast(null),4500);},[]);
+  const notice=useCallback((text,type='info')=>{clearTimeout(toastTimer.current);setToast({text,type});toastTimer.current=setTimeout(()=>setToast(null),type==='error'?9000:4500);},[]);
   const change=fn=>{const old=projectRef.current,next=typeof fn==='function'?fn(old):fn;if(next===old)return;history.current.undo.push(old);if(history.current.undo.length>40)history.current.undo.shift();history.current.redo=[];projectRef.current=next;setProject(next);setHistoryTick(n=>n+1);setDirty(true);};
   const accept=(p,path=null)=>{setRename(false);history.current={undo:[],redo:[]};setHistoryTick(n=>n+1);player.current?.pause();voicePlayer.current?.pause();setPlaying(false);setIsVoicePlaying(false);projectRef.current=p;setProject(p);setSelected(p.clips[0]?.id||null);setMode('timeline');setDirty(false);setSavedPath(path);setSavedAt(null);setSourceTime(p.clips[0]?.start||0);};
   const action=async(label,fn)=>{setBusy(label);try{return await fn();}catch(e){notice(e.message,'error');}finally{setBusy('');}};
@@ -67,10 +72,25 @@ function App(){
   useEffect(()=>{if(native)api('setDirty',dirty).catch(()=>{});},[dirty]);
   useEffect(()=>{if(native)return window.yingxu.onToolProgress(data=>setToolJob(s=>({...s,...data,running:true})));},[]);
   useEffect(()=>{api('getUpdateState').then(setUpdateState).catch(()=>{});if(native)return window.yingxu.onUpdateState(setUpdateState);},[]);
+  useEffect(()=>{if(native)return window.yingxu.onProjectPatch(patched=>{projectRef.current=patched;setProject(patched);setDirty(true);});},[]);
   const runTool=async(label,fn)=>{setToolJob({label,progress:0,running:true});try{const result=await fn();setToolJob({label:result===null?'已取消操作':'任务完成',progress:result===null?0:1,running:false});return result;}catch(error){setToolJob(job=>({...job,label:error.message,running:false,error:true}));notice(error.message,'error');throw error;}};
   const checkDiscard=()=>{if(toolJob?.running||exportState?.running){notice('请先等待当前任务完成，或取消任务。');return false;}return !dirty||window.confirm('当前修改尚未保存，是否放弃这些修改？');};
   const loadDemo=()=>{if(checkDiscard())action('正在读取示例素材',async()=>accept(await api('demo')));};
-  const newProject=()=>{if(checkDiscard())action('正在新建项目',async()=>accept(await api('newProject')));};
+  const newProject=()=>{
+    if(toolJob?.running||exportState?.running){notice('请先等待当前任务完成，或取消任务。');return;}
+    action('正在保存并新建项目',async()=>{
+      let archived=false;
+      if(native){
+        const res=await api('archiveToRecent',projectRef.current,savedPath,agentDraftRef.current);
+        archived=Boolean(res?.archived);
+      }
+      agentDraftRef.current='';
+      accept(await api('newProject'));
+      setToolJob(null);
+      setResetSeq(n=>n+1);
+      notice(archived?'原项目已自动保存到最近项目，已新建空白项目':'已新建空白项目');
+    });
+  };
   const importFolder=()=>{if(checkDiscard())action('正在读取素材和文案',async()=>{const p=await api('importFolder');if(p){accept(p);setDirty(true);notice('素材已导入，可以开始标记片段');}});};
   const importFile=(kind,path)=>{if(toolJob?.running||exportState?.running){notice('请先等待当前任务完成，或取消任务。');return;}return action('正在导入素材',async()=>{const p=await api('importFile',kind,projectRef.current,path);if(p){const keep=selectedRef.current;accept(p,savedPath);if(kind!=='source')setSelected(keep);setDirty(true);notice('素材已导入');}});};
   const openProject=()=>{if(checkDiscard())action('正在打开项目',async()=>{const result=await api('open');if(result){accept(result.project,result.path);setModal(null);notice('项目已打开');}});};
@@ -231,11 +251,13 @@ function App(){
     <aside className="rail">
       <div className="brand" title="映序"><Clapperboard size={25} strokeWidth={1.8}/></div>
       <div className="rail-links">
-        <button className={`rail-link ${!modal||modal==='recent'?'selected':''}`} onClick={()=>setModal(null)} title="剪辑工作台"><Layers3 size={20}/><span>剪辑</span></button>
+        <button className={`rail-link ${workspace==='editor'&&(!modal||modal==='recent')?'selected':''}`} onClick={()=>{setWorkspace('editor');setModal(null);}} title="剪辑工作台"><Layers3 size={20}/><span>剪辑</span></button>
+        <button className={`rail-link ${workspace==='agent'&&!modal?'selected':''}`} onClick={()=>{setWorkspace('agent');setModal(null);player.current?.pause();voicePlayer.current?.pause();}} title="灵感 Agent · 看片写文案与一键匹配"><Sparkles size={20}/><span>灵感</span></button>
+        <button className={`rail-link ${workspace==='voice'&&!modal?'selected':''}`} onClick={()=>{setWorkspace('voice');setModal(null);player.current?.pause();voicePlayer.current?.pause();}} title="本地配音与声音克隆"><Mic size={20}/><span>配音</span></button>
         <button className={`rail-link ${modal==='assets'?'selected':''}`} onClick={()=>setModal('assets')} title="导入素材"><Folder size={20}/><span>素材</span></button>
         <button className={`rail-link ${modal==='script'?'selected':''}`} onClick={()=>setModal('script')} title="查看文案"><FileText size={20}/><span>文案</span></button>
       </div>
-      <div className="rail-bottom"><button className={`rail-link ${modal==='tools'?'selected':''}`} onClick={()=>setModal('tools')} title="工具与设置"><Settings2 size={20}/><span>工具</span></button><span className="rail-version">{env.version||'0.6.0'}</span></div>
+      <div className="rail-bottom"><button className={`rail-link ${modal==='tools'?'selected':''}`} onClick={()=>setModal('tools')} title="工具与设置"><Settings2 size={20}/><span>工具</span></button><span className="rail-version">{env.version||'0.6.1'}</span></div>
     </aside>
 
     <header className="topbar">
@@ -249,6 +271,24 @@ function App(){
         <div className="export-menu-wrap"><button className="button primary" aria-haspopup="menu" aria-expanded={exportMenu} onClick={()=>setExportMenu(value=>!value)} disabled={!clips.length||disabled}><ArrowUpRight size={16}/>导出<ChevronDown size={13}/></button>{exportMenu&&<><button className="menu-dismiss" tabIndex={-1} aria-label="收起导出菜单" onClick={()=>setExportMenu(false)}/><div className="export-menu" role="menu"><button role="menuitem" onClick={exportProject}><Film size={17}/><span><strong>导出视频</strong><small>生成 MP4 视频文件</small></span></button><button role="menuitem" onClick={exportToJianying}><ArrowUpRight size={17}/><span><strong>导出到剪映</strong><small>生成可继续精剪的草稿</small></span></button></div></>}</div></div>
     </header>
 
+    {workspace==='agent'&&<InspirationAgent api={api} native={native} project={project}
+      resetSeq={resetSeq}
+      onDraftChange={text=>{agentDraftRef.current=text;}}
+      onImportSource={explicitPath=>importFile('source',explicitPath)}
+      onProjectChange={p=>{change(p);}}
+      onCompleteMatch={p=>{installTimeline(p);setWorkspace('editor');}}
+      runTool={runTool} job={toolJob} onDismissJob={()=>setToolJob(null)} notify={notice}
+      onOpenModelConfig={()=>{setToolTab('model');setModal('tools');}}
+      onOpenVoiceStudio={()=>{setWorkspace('voice');setModal(null);}}/>}
+
+    {workspace==='voice'&&<VoiceStudio api={api} native={native} project={project}
+      resetSeq={resetSeq}
+      onProjectChange={p=>{change(p);}}
+      runTool={runTool} job={toolJob} notify={notice}
+      onGoAgent={()=>{setWorkspace('agent');setModal(null);}}
+      onGoEditor={()=>{setWorkspace('editor');setModal(null);}}/>}
+
+    {workspace==='editor'&&<>
     <aside className="asset-panel">
       <div className="panel-heading"><h2>素材库 <span>{[project?.source,project?.voice,project?.script].filter(Boolean).length.toString().padStart(2,'0')}</span></h2><IconButton icon={Plus} label="添加素材" onClick={()=>setModal('assets')} disabled={disabled}/></div>
       <div className="asset-filters">{[['all','全部'],['source','视频'],['voice','音频'],['script','文案']].map(([key,label])=><button key={key} className={assetFilter===key?'active':''} onClick={()=>setAssetFilter(key)}>{label}</button>)}</div>
@@ -286,7 +326,7 @@ function App(){
           <div className="transport-right"><span className="preview-quality">适应画布</span><IconButton icon={Expand} label="全屏预览" onClick={()=>stage.current?.requestFullscreen?.()}/></div>
         </div>
       </div>
-      <div className="preview-footnote"><span><Keyboard size={13}/><kbd>Space</kbd> 播放 / 暂停</span><span><kbd>I</kbd> 入点 <kbd>O</kbd> 出点</span><button onClick={()=>setModal('tools')}>工具与设置 <span className="tiny-dot"/> v{env.version||'0.6.0'}</button></div>
+      <div className="preview-footnote"><span><Keyboard size={13}/><kbd>Space</kbd> 播放 / 暂停</span><span><kbd>I</kbd> 入点 <kbd>O</kbd> 出点</span><button onClick={()=>setModal('tools')}>工具与设置 <span className="tiny-dot"/> v{env.version||'0.6.1'}</button></div>
     </main>
 
     <aside className="inspector">
@@ -316,11 +356,12 @@ function App(){
       onEdit={editClip} onUndo={()=>restoreHistory('undo')} onRedo={()=>restoreHistory('redo')}
       canUndo={history.current.undo.length>0} canRedo={history.current.redo.length>0}
       onMatch={()=>openMatching()} onReplace={()=>openMatching(true)} onImport={importFolder}/>
+    </>}
 
-    <footer className="statusbar"><span><span className="status-dot"/>{env.ffmpeg?'视频引擎就绪':'正在检查视频引擎'}<span className="status-separator">/</span>{native?'本地桌面版':'浏览器预览'}</span><span>映序 {env.version||'0.6.0'} <span className="status-separator">·</span> 解说剪辑工作台</span></footer>
+    <footer className="statusbar"><span><span className="status-dot"/>{env.ffmpeg?'视频引擎就绪':'正在检查视频引擎'}<span className="status-separator">/</span>{native?'本地桌面版':'浏览器预览'}</span><span>映序 {env.version||'0.6.1'} <span className="status-separator">·</span> 解说剪辑工作台</span></footer>
     {project?.voice&&<audio ref={voicePlayer} src={project.voice.url} onPlay={()=>setIsVoicePlaying(true)} onPause={()=>setIsVoicePlaying(false)} onEnded={()=>setIsVoicePlaying(false)} muted={muted}/>}
     {toast&&<div className={`toast ${toast.type}`} role="status">{toast.type==='error'?<X size={17}/>:<CheckCircle2 size={17}/>}<span>{toast.text}</span><button onClick={()=>setToast(null)} aria-label="关闭提示"><X size={14}/></button></div>}
-    {toolJob?.running&&modal!=='tools'&&<div className="global-tool-progress"><LoaderCircle size={17} className="spin"/><strong>{toolJob.label}</strong><span>{Math.round((toolJob.progress||0)*100)}%</span><button onClick={()=>api('cancelTool')}>取消</button><div className="progress-track"><span style={{width:`${(toolJob.progress||0)*100}%`}}/></div></div>}
+    {(toolJob?.running||toolJob?.error)&&modal!=='tools'&&<div className={`global-tool-progress ${toolJob.error?'is-error':''}`}>{toolJob.error?<AlertCircle size={17}/>:<LoaderCircle size={17} className="spin"/>}<strong>{toolJob.error?`执行中断：${toolJob.label}`:toolJob.label}</strong><span>{toolJob.error?'已保留已完成进度':`${Math.round((toolJob.progress||0)*100)}%`}</span>{toolJob.running?<button onClick={()=>api('cancelTool')}>取消</button>:<button onClick={()=>setToolJob(null)}>关闭</button>}<div className="progress-track"><span style={{width:`${(toolJob.progress||0)*100}%`}}/></div></div>}
     {exportState&&<div className={`export-progress ${exportState.result?.isDraft?'draft-export-state':''}`}><div className="export-progress-heading">{exportState.running?<LoaderCircle size={18} className="spin"/>:exportState.result?.isDraft&&!exportState.result.registered?<AlertCircle size={18}/>:<CheckCircle2 size={18}/>}<strong>{exportState.label}</strong><span>{Math.round(exportState.progress*100)}%</span><IconButton icon={X} label={exportState.running?'取消导出':'关闭导出结果'} onClick={()=>exportState.running?api('cancelExport'):setExportState(null)}/></div><div className="progress-track"><span style={{width:`${exportState.progress*100}%`}}/></div>{exportState.result?.isDraft&&!exportState.result.registered&&<><p className="draft-register-note">{exportState.result.registerMessage||'草稿文件已生成，但还没有加入剪映的草稿列表。请完全退出剪映（包括右下角托盘），再点下面按钮。'}</p><button className="button primary draft-register-button" onClick={registerExportDraft} disabled={toolJob?.running}>加入剪映草稿列表</button></>}{exportState.result&&<button className="text-button" onClick={()=>api('reveal',exportState.result.path)}>打开草稿所在位置 <ArrowUpRight size={13}/></button>}</div>}
     {modal&&<div className="modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setModal(null);}}><section className={`modal ${modal==='script'?'script-modal':''} ${modal==='tools'?'tools-modal':''} ${modal==='recent'?'recent-modal':''}`} role="dialog" aria-modal="true" aria-label={{tools:'工具与设置',assets:'导入素材',script:'解说文案',recent:'最近项目'}[modal]}><div className="modal-heading"><div><span className="eyebrow">映序 / 本地工作区</span><h2>{{tools:'工具与设置',assets:'导入素材',script:'解说文案',recent:'最近项目'}[modal]}</h2></div><IconButton icon={X} label="关闭窗口" onClick={()=>setModal(null)}/></div>
       {modal==='recent'&&<RecentProjects api={api} currentPath={savedPath} onOpen={openRecentProject} onBrowse={openProject} disabled={disabled}/>}

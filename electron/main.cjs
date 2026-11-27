@@ -12,11 +12,18 @@ const eventPlanner=require('./event-planner.cjs');
 const {concurrent}=require('./concurrent.cjs');
 const {settingsStore}=require('./model-settings.cjs');
 const {recentProjects}=require('./recent-projects.cjs');
+const {promptStore}=require('./prompt-presets.cjs');
+const {ttsService}=require('./tts-service.cjs');
+const scriptWriter=require('./script-writer.cjs');
 const jianying=require('./jianying.cjs');
 
 protocol.registerSchemesAsPrivileged([{scheme:'yingxu-media',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true}}]);
 let win,exportController,toolController,toolStatus,dirty=false,closeApproved=false;
 const modelSettings=()=>settingsStore(path.join(app.getPath('userData'),'model-settings.json'),safeStorage);
+const promptPresets=()=>promptStore(path.join(app.getPath('userData'),'prompt-presets.json'));
+let ttsInstance;
+const tts=()=>ttsInstance??=ttsService({userDataDir:app.getPath('userData'),ffmpegPath:()=>engine.findTool('ffmpeg'),engine});
+const scriptsDir=()=>path.join(app.getPath('userData'),'scripts');
 const analysisCache=()=>path.join(app.getPath('userData'),'analysis');
 const modelsDir=()=>path.join(app.getPath('userData'),'models');
 const bundledModelsDir=()=>process.resourcesPath?path.join(process.resourcesPath,'models'):path.join(__dirname,'../build-resources/models');
@@ -131,7 +138,7 @@ const calls={
         }
       }
       const result=await automation.autoTimeline(p,{...task,
-        arrange:config?rows=>eventPlanner.planRows(p,rows,config,analysisCache(),task):null});
+        arrange:config?rows=>eventPlanner.planRows(p,rows,config,analysisCache(),{...task,concurrency:4}):null});
       if(config&&result.originalDialogue?.skipped>0){
         try{
           task.onProgress({progress:.89,label:'正在用模型补检未命中的原画对白'});
@@ -176,6 +183,209 @@ const calls={
       }catch{}
     }
     return {...result,project:await hydrate(engine.validateProject(result.project))};
+  },
+  async getPromptPresets(){return promptPresets().list();},
+  async savePromptPreset(input){return promptPresets().save(input);},
+  async selectPromptPreset(id){return promptPresets().select(id);},
+  async deletePromptPreset(id){return promptPresets().remove(id);},
+  async savePromptPreferences(patch){return promptPresets().savePreferences(patch);},
+  async getTtsState(){
+    const state=await tts().readState();
+    const health=await tts().checkHealth(state.serverUrl);
+    return {
+      ...state,
+      health,
+      presets:state.presets.map(p=>({...p,previewUrl:mediaUrl(p.audioPath)})),
+    };
+  },
+  async saveTtsSettings(patch){
+    await tts().saveSettings(patch);
+    return calls.getTtsState();
+  },
+  async pickReferenceAudio(input={}){
+    let file=input.explicitPath;
+    if(!file){
+      const result=await dialog.showOpenDialog(win,{title:'选择用于声音克隆的参考音频',properties:['openFile'],filters:[{name:'音频文件',extensions:engine.AUDIO.map(e=>e.slice(1))}]});
+      if(result.canceled)return null;
+      file=result.filePaths[0];
+    }
+    await tts().addPreset({name:input.name,sourceFile:file});
+    return calls.getTtsState();
+  },
+  async removeTtsPreset(id){
+    await tts().removePreset(id);
+    return calls.getTtsState();
+  },
+  async ttsHealth(url){return tts().checkHealth(url);},
+  async startTtsServer(){return toolTask('正在启动本机 IndexTTS 语音服务',task=>tts().startServer(task));},
+  async stopTtsServer(){return tts().stopServer();},
+  async saveScriptText(project,text,name='创作文案.txt'){
+    const p=engine.validateProject(project);
+    const clean=String(text||'').trim();
+    if(!clean)throw new Error('文案内容不能为空。');
+    await fs.mkdir(scriptsDir(),{recursive:true});
+    const outFile=path.join(scriptsDir(),`文案-${Date.now()}.txt`);
+    await fs.writeFile(outFile,clean,'utf8');
+    p.script={path:outFile,name:String(name||'创作文案.txt').slice(0,80),text:clean};
+    return hydrate(p);
+  },
+  async archiveToRecent(project,existingPath,unsavedScript=''){
+    const p=engine.validateProject(project);
+    const cleanUnsaved=String(unsavedScript||'').trim();
+    if(cleanUnsaved&&(!p.script||p.script.text!==cleanUnsaved)){
+      await fs.mkdir(scriptsDir(),{recursive:true});
+      const outFile=path.join(scriptsDir(),`文案-${Date.now()}.txt`);
+      await fs.writeFile(outFile,cleanUnsaved,'utf8');
+      p.script={path:outFile,name:p.script?.name||`${p.source?path.parse(p.source.name).name:'创作'}-文案.txt`,text:cleanUnsaved};
+    }
+    if(!p.source&&!p.voice&&!p.script&&!p.clips.length)return {archived:false};
+    let target=existingPath;
+    if(!target||typeof target!=='string'||!path.isAbsolute(target)||path.extname(target).toLowerCase()!=='.yingxu'){
+      const recovery=path.join(app.getPath('userData'),'recovery');await fs.mkdir(recovery,{recursive:true});
+      const safeName=String(p.name||'未命名项目').replace(/[<>:"/\\|?*]/g,'_').slice(0,60)||'未命名项目';
+      target=path.join(recovery,`${safeName}-${Date.now()}.yingxu`);
+    }
+    await engine.saveProject(p,target);
+    await remember(target,p.name);
+    return {archived:true,path:target};
+  },
+  async exportScriptFile(text,suggestedName='解说文案.txt'){
+    const clean=String(text||'').trim();
+    if(!clean)throw new Error('没有可导出的文案内容。');
+    const r=await dialog.showSaveDialog(win,{title:'导出解说文案',defaultPath:path.join(app.getPath('documents'),suggestedName),filters:[{name:'文本文件',extensions:['txt']}]});
+    if(r.canceled)return null;
+    await fs.writeFile(r.filePath,clean,'utf8');
+    return r.filePath;
+  },
+  async generateAgentScript(project,{prompt,wordCount='',recognizeFirst=true,model='small',device='auto'}={}){
+    let p=engine.validateProject(project);
+    if(!p.source)throw new Error('请先在左侧「灵感」页面上传或导入原片。');
+    return toolTask('正在看片创作文案',async task=>{
+      const config=await modelSettings().privateSettings();
+      if(!config.baseUrl||!config.model)throw new Error('请先在底部「工具 → 模型配置」填写并保存模型服务地址与名称。');
+      if(recognizeFirst){
+        const fp=await automation.fingerprint(p.source.path);
+        const needAsr=!p.analysis?.source||p.analysis.source.fingerprint!==fp||!p.analysis.source.segments?.some(s=>s.words?.length)||p.analysis.source.asrVersion!==automation.ASR_VERSION;
+        if(needAsr){
+          const analysis=await automation.transcribe(p.source,analysisCache(),{...task,model,device,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
+            onProgress:ev=>task.onProgress({...ev,progress:(ev.progress||0)*0.22,label:`原片对白识别：${ev.label}`})});
+          p.analysis={...p.analysis,source:analysis};
+        }
+      }
+      const generated=await scriptWriter.generateScript({
+        source:p.source,
+        analysis:p.analysis?.source,
+        config,
+        userPrompt:prompt,
+        wordCount,
+        cacheDir:analysisCache(),
+        ffmpeg:engine.findTool('ffmpeg'),
+        signal:task.signal,
+        onProgress:ev=>task.onProgress({...ev,progress:recognizeFirst?0.22+(ev.progress||0)*0.78:(ev.progress||0)}),
+      });
+      await fs.mkdir(scriptsDir(),{recursive:true});
+      const outFile=path.join(scriptsDir(),`创作文案-${Date.now()}.txt`);
+      await fs.writeFile(outFile,generated.text,'utf8');
+      p.script={path:outFile,name:`${path.parse(p.source.name).name}-创作文案.txt`,text:generated.text};
+      return {text:generated.text,mode:generated.mode,project:await hydrate(p)};
+    });
+  },
+  async synthesizeVoiceover(project,{scriptText,presetId,speed,volume,inferMode}={}){
+    let p=engine.validateProject(project);
+    const text=String(scriptText||p.script?.text||'').trim();
+    if(!text)throw new Error('请先输入或创作解说文案。');
+    return toolTask('正在用克隆音色生成配音',async task=>{
+      if(scriptText&&scriptText!==p.script?.text){
+        await fs.mkdir(scriptsDir(),{recursive:true});
+        const scriptFile=path.join(scriptsDir(),`文案-${Date.now()}.txt`);
+        await fs.writeFile(scriptFile,text,'utf8');
+        p.script={path:scriptFile,name:p.script?.name||'创作文案.txt',text};
+      }
+      const out=await tts().synthesizeVoiceover({scriptText:text,presetId,speed,volume,inferMode,autoStart:true,signal:task.signal,onProgress:task.onProgress});
+      p.voice=await engine.probe(out.path);
+      if(p.analysis)p.analysis.voice=null;
+      delete p.matches;
+      if(['source','mute'].includes(p.settings.audio))p.settings={...p.settings,audio:'story'};
+      return {synthesized:out,project:await hydrate(p)};
+    });
+  },
+  async oneClickAgentMatch(project,{scriptText,useExistingVoice=false,ttsOptions={},matchOptions={}}={}){
+    let p=engine.validateProject(project);
+    if(!p.source)throw new Error('请先上传或导入原片。');
+    const text=String(scriptText||p.script?.text||'').trim();
+    if(!text)throw new Error('请先创作或填入解说文案。');
+    return toolTask('一键配音并匹配画面',async task=>{
+      await fs.mkdir(scriptsDir(),{recursive:true});
+      const scriptFile=path.join(scriptsDir(),`创作文案-${Date.now()}.txt`);
+      await fs.writeFile(scriptFile,text,'utf8');
+      p.script={path:scriptFile,name:p.script?.name||`${path.parse(p.source.name).name}-创作文案.txt`,text};
+      const scriptKey=`${text.length}:${text.slice(0,40)}:${text.slice(-40)}`;
+      const pushPatch=async()=>{if(win&&!win.isDestroyed())win.webContents.send('yingxu:project-patch',await hydrate(engine.validateProject(p)));};
+
+      let progressOffset=0;
+      if(!useExistingVoice||!p.voice){
+        const synth=await tts().synthesizeVoiceover({
+          scriptText:text,
+          presetId:ttsOptions.presetId,
+          speed:ttsOptions.speed,
+          volume:ttsOptions.volume,
+          inferMode:ttsOptions.inferMode,
+          autoStart:true,
+          signal:task.signal,
+          onProgress:ev=>task.onProgress({...ev,progress:(ev.progress||0)*0.36,label:`克隆配音：${ev.label}`}),
+        });
+        p.voice={...(await engine.probe(synth.path)),scriptKey};
+        if(p.analysis)p.analysis.voice=null;
+        delete p.matches;
+        if(['source','mute'].includes(p.settings.audio))p.settings={...p.settings,audio:'story'};
+        await pushPatch();
+        progressOffset=0.36;
+      }
+
+      const config=matchOptions.useModel!==false?await modelSettings().privateSettings():null;
+      const activeConfig=config?.baseUrl&&config?.model?config:null;
+      const asrModel=matchOptions.model||'small';
+      const asrDevice=matchOptions.device||'auto';
+
+      let asrUpdated=false;
+      for(const [i,kind] of ['source','voice'].entries()){
+        const fp=await automation.fingerprint(p[kind].path);
+        const needAsr=!p.analysis?.[kind]||p.analysis[kind].fingerprint!==fp||p.analysis[kind].model!==asrModel||!p.analysis[kind].segments.some(s=>s.words?.length)||(kind==='source'&&p.analysis[kind].asrVersion!==automation.ASR_VERSION);
+        if(needAsr){
+          const analysis=await automation.transcribe(p[kind],analysisCache(),{...task,model:asrModel,device:asrDevice,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
+            onProgress:ev=>task.onProgress({...ev,progress:progressOffset+i*0.08+(ev.progress||0)*0.08,label:`${kind==='source'?'原片':'配音'}识别：${ev.label}`})});
+          p.analysis={...p.analysis,[kind]:analysis};
+          asrUpdated=true;
+        }
+      }
+      if(asrUpdated)await pushPatch();
+
+      const result=await automation.autoTimeline(p,{
+        ...task,
+        onProgress:ev=>task.onProgress({...ev,progress:0.52+(ev.progress||0)*0.40}),
+        arrange:activeConfig?rows=>eventPlanner.planRows(p,rows,activeConfig,analysisCache(),{
+          ...task,
+          concurrency:4,
+          onProgress:ev=>task.onProgress({...ev,progress:0.52+(ev.progress||0)*0.36}),
+        }):null,
+      });
+      if(activeConfig&&result.originalDialogue?.skipped>0){
+        try{
+          task.onProgress({progress:0.90,label:'正在用模型补检未命中的原画对白'});
+          const recovered=await require('./original-dialogue.cjs').restoreDialogueWithModel(result.project,automation.chat,activeConfig,{signal:task.signal});
+          result.project=engine.validateProject(recovered.project);
+          result.originalDialogue={inserted:recovered.inserted,skipped:recovered.skipped};
+        }catch(error){if(task.signal.aborted)throw error;}
+      }
+      task.onProgress({progress:0.94,label:'生成时间线和镜头缩略图'});
+      result.project=await hydrate(result.project,{signal:task.signal});
+      if(task.signal.aborted)throw new Error('已取消任务');
+      const recovery=path.join(app.getPath('userData'),'recovery');await fs.mkdir(recovery,{recursive:true});
+      result.recoveryPath=path.join(recovery,`自动匹配-${Date.now()}.yingxu`);
+      await engine.saveProject(result.project,result.recoveryPath);
+      await remember(result.recoveryPath,result.project.name);
+      return result;
+    });
   },
   async registerDraft(folder){
     if(typeof folder!=='string'||!path.isAbsolute(folder))throw new Error('草稿路径无效。');
@@ -359,3 +569,4 @@ else{
   app.whenReady().then(createWindow).catch(error=>{dialog.showErrorBox('映序启动失败',error.message);app.quit();});
 }
 app.on('window-all-closed',()=>app.quit());
+app.on('before-quit',()=>{ttsInstance?.stopServer().catch(()=>{});automation.closeSheetWorker?.();});
