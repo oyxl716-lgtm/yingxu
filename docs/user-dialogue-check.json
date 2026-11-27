@@ -1,0 +1,20 @@
+{
+  "version": "0.5.9",
+  "project": "第9集",
+  "readOnly": true,
+  "originalProjectUnchanged": true,
+  "requested": 10,
+  "inserted": 2,
+  "skipped": 8,
+  "sourceRanges": [
+    {
+      "start": 2122.5333333333333,
+      "end": 2127.3
+    },
+    {
+      "start": 2122.5333333333333,
+      "end": 2127.3
+    }
+  ],
+  "reason": "Only source dialogue with a sufficiently close transcript was inserted in the in-memory copy."
+}

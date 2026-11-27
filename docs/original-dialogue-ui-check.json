@@ -1,0 +1,11 @@
+{
+  "version": "0.5.9",
+  "builtRenderer": true,
+  "realMediaPlayback": true,
+  "originalVideoUnmuted": true,
+  "narratorPausedDuringDialogue": true,
+  "narratorResumedWithoutSkipping": true,
+  "inspectorTrimRetainsOriginalRole": true,
+  "persistentUnmatchedCount": true,
+  "restoreButton": true
+}

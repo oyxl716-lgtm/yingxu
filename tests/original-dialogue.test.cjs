@@ -1,0 +1,100 @@
+const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs/promises'),path=require('node:path'),os=require('node:os');
+const engine=require('../electron/engine.cjs'),automation=require('../electron/automation.cjs');
+const {parseScript,restoreDialogue,locateQuote,restoreDialogueWithModel}=require('../electron/original-dialogue.cjs');
+const narration=require('../electron/narration.cjs');
+const first='大家走进会议室开始开会。',second='散会后他们一起回家。';
+const quote='这件事情一定要办得妥妥当当。';
+function fixture(){
+  const p=engine.freshProject();p.source={path:path.resolve('source.mp4'),duration:60,hasAudio:true};p.voice={path:path.resolve('voice.wav'),duration:4};
+  p.script={path:path.resolve('script.txt'),text:`${first}\n原画：\n周总理：“${quote}”\n${second}`};
+  p.analysis={source:{...p.source,segments:[{start:20,end:23,text:quote}]},voice:{...p.voice,segments:[{start:0,end:2,text:first},{start:2,end:4,text:second}]}};
+  p.matches=[first,second].map((text,i)=>({id:'row'+i,text,scriptText:text,voiceStart:i*2,voiceEnd:(i+1)*2,confirmed:true,selected:0,candidates:[{start:10+i*20,end:12+i*20}]}));
+  p.clips=[{id:'a',start:10,end:12,label:first,matchId:'row0'},{id:'b',start:30,end:32,label:second,matchId:'row1'}];return p;
+}
+test('explicit original markers are separated from narration, and quoted narration stays narration',()=>{
+  assert.deepEqual(parseScript(`原画：\n甲：“${quote}”\n${first}\n他想起了“以前的承诺”。`).map(p=>p.kind),['original','narration','narration']);
+  assert.deepEqual(narration.paragraphs(fixture().script.text),[first,second]);
+});
+test('restoring source dialogue inserts at script boundaries, retains edits and never duplicates on repeat',async()=>{
+  const p=fixture(),r=restoreDialogue(p);assert.equal(r.inserted,1);assert.equal(r.skipped,0);
+  assert.deepEqual(r.project.clips.map(c=>c.audioRole||c.id),['a','original','b']);assert.equal(r.project.settings.audio,'story');
+  assert.equal(p.clips.length,2);assert.equal(restoreDialogue(r.project).project.clips.length,3);
+  const generated=automation.buildTimeline(p,p.matches);assert.equal(generated.clips[1].audioRole,'original');
+  assert.equal(narration.auditTimeline(generated).narrationFrames,120);
+  const validated=engine.validateProject(r.project);assert.equal(validated.clips[1].audioRole,'original');assert.deepEqual(validated.dialogueReport,{requested:1,inserted:1,skipped:0});
+  const {audioPlan}=await import('../shared/audio-plan.mjs'),plan=audioPlan(validated);
+  assert.deepEqual(plan.map(p=>p.kind),['voice','source','voice']);assert.equal(plan[2].voiceStart,2);assert.equal(plan[2].start,2+plan[1].duration);
+  const {editTimeline}=await import('../src/timeline.mjs');
+  const split=editTimeline(validated,{type:'split',id:validated.clips[1].id,at:21});assert.equal(split.clips.filter(c=>c.audioRole==='original').length,2);
+  assert.equal(audioPlan(split).at(-1).voiceStart,2);
+});
+test('absent or badly rewritten source quotes never become guessed original audio',()=>{
+  const p=fixture();p.analysis.source.segments=[{start:20,end:23,text:'宇宙飞船已经到达火星轨道'}];
+  const r=restoreDialogue(p);assert.equal(r.inserted,0);assert.equal(r.skipped,1);assert.equal(r.project.clips,p.clips);assert.equal(r.project.dialogueReport.skipped,1);
+  assert.equal(locateQuote(quote,narration.timedCharacters({duration:60,segments:[{start:0,end:1,text:'这件事情一定要'},{start:30,end:31,text:'办得妥妥当当'}]})),null);
+  assert.throws(()=>restoreDialogue({...fixture(),source:{...p.source,hasAudio:false}}),/没有声音/);
+});
+
+test('locateQuote handles paraphrased clauses and ASR typos, and AI fallback recovers homophone quotes safely',async()=>{
+  const chars=narration.timedCharacters({duration:120,segments:[
+    {start:10,end:13,text:'现在朝鲜战场上的总指挥是彭老总'},
+    {start:13,end:16,text:'我哪里有权利下命令啊'},
+    {start:50,end:53,text:'父亲 密室来殿'},
+  ]});
+  const hit=locateQuote('现在前方由彭老总负责，我哪里能替他下命令啊。',chars);
+  assert.ok(hit&&hit.start>=10&&hit.end<=16);
+
+  const p=fixture();
+  p.script={path:path.resolve('script.txt'),text:`${first}\n原画：\n甲：“父亲，前线来电。岸英出事了。”\n${second}`};
+  p.analysis.source.segments=[{start:40,end:43,text:'父亲 密室来殿'},{start:50,end:53,text:'宇宙飞船起飞'}];
+  const aiResult=await restoreDialogueWithModel(p,async()=>{
+    return JSON.stringify({matches:[{id:0,startSec:40,endSec:43}]});
+  },{baseUrl:'https://example.com/v1',model:'test-model'});
+  assert.equal(aiResult.inserted,1);
+  assert.equal(aiResult.skipped,0);
+
+  const rejectedHallucination=await restoreDialogueWithModel(p,async()=>{
+    return JSON.stringify({matches:[{id:0,startSec:50,endSec:53}]});
+  },{baseUrl:'https://example.com/v1',model:'test-model'});
+  assert.equal(rejectedHallucination.inserted,0);
+  assert.equal(rejectedHallucination.skipped,1);
+});
+
+async function tonePower(file,at,duration=.3){
+  const pcm=await engine.run(engine.findTool('ffmpeg'),['-hide_banner','-loglevel','error','-ss',String(at),'-i',file,'-t',String(duration),'-vn','-ar','8000','-ac','1','-f','f32le','pipe:1']);
+  const power=f=>{let re=0,im=0;for(let i=0;i<pcm.length/4;i++){const a=2*Math.PI*f*i/8000,v=pcm.readFloatLE(i*4);re+=v*Math.cos(a);im+=v*Math.sin(a);}return re*re+im*im;};
+  return {source:power(440),voiceA:power(660),voiceB:power(880)};
+}
+test('real MP4 and Jianying sound alternate without overlap or skipping the narration after a dialogue',async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-dialogue-'));
+  try{
+    const source=path.join(root,'原片.mp4'),voice=path.join(root,'解说.wav'),output=path.join(root,'交替.mp4'),ffmpeg=engine.findTool('ffmpeg');
+    await engine.run(ffmpeg,['-hide_banner','-loglevel','error','-y','-f','lavfi','-i','color=c=blue:s=320x180:r=30:d=4','-f','lavfi','-i','sine=frequency=440:duration=4','-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac',source]);
+    await engine.run(ffmpeg,['-hide_banner','-loglevel','error','-y','-f','lavfi','-i','sine=frequency=660:duration=1','-f','lavfi','-i','sine=frequency=880:duration=1','-filter_complex','[0:a][1:a]concat=n=2:v=0:a=1[a]','-map','[a]',voice]);
+    const p=engine.freshProject();p.source=await engine.probe(source);p.voice=await engine.probe(voice);p.settings.audio='story';
+    p.clips=[{id:'a',start:0,end:1,label:'解说1'},{id:'b',start:2,end:3,label:'原画',audioRole:'original'},{id:'c',start:1,end:2,label:'解说2'}];
+    await engine.exportVideo(p,output);assert.ok(Math.abs((await engine.probe(output)).duration-3)<.1);
+    let power=await tonePower(output,.2);assert.ok(power.voiceA>power.source*100&&power.voiceA>power.voiceB*100);
+    power=await tonePower(output,1.2);assert.ok(power.source>power.voiceA*100&&power.source>power.voiceB*100);
+    power=await tonePower(output,2.2);assert.ok(power.voiceB>power.source*100&&power.voiceB>power.voiceA*100);
+    const draft=await automation.worker({action:'draft',project:p,folder:root,ffmpeg});
+    const data=JSON.parse(await fs.readFile(path.join(draft.path,'draft_content.json'),'utf8'));
+    const meta=JSON.parse(await fs.readFile(path.join(draft.path,'draft_meta_info.json'),'utf8'));
+    const lib=meta.draft_materials.find(g=>g.type===0).value;
+    assert.ok(lib.some(m=>m.metetype==='video'&&m.id===data.materials.videos[0].id&&m.file_Path.endsWith('原片.mp4')));
+    assert.ok(lib.some(m=>m.metetype==='music'&&m.file_Path.endsWith('解说.wav')));
+    const sourceTrack=data.tracks.find(t=>t.name==='原片对白').segments,narrator=data.tracks.find(t=>t.name==='独立声音').segments;
+    assert.equal(sourceTrack.length,1);assert.equal(sourceTrack[0].target_timerange.start,1000000);assert.equal(sourceTrack[0].target_timerange.duration,1000000);
+    assert.deepEqual(narrator.map(s=>s.target_timerange.start),[0,2000000]);assert.deepEqual(narrator.map(s=>s.source_timerange.start),[0,1000000]);
+    assert.ok(data.tracks.find(t=>t.name==='原片画面').segments.every(s=>s.volume===0));
+    const originalFile=data.materials.audios.find(a=>a.id===sourceTrack[0].material_id).path;
+    power=await tonePower(originalFile,.2);assert.ok(power.source>power.voiceA*100);
+    p.settings.audio='voice';await engine.exportVideo(p,path.join(root,'仅解说.mp4'));
+    const silence=await engine.run(ffmpeg,['-hide_banner','-loglevel','error','-ss','1.2','-i',path.join(root,'仅解说.mp4'),'-t','0.2','-vn','-ar','8000','-ac','1','-f','f32le','pipe:1']);
+    for(let i=0;i<silence.length;i+=4)assert.ok(Math.abs(silence.readFloatLE(i))<.001);
+    const fractional={...p,settings:{...p.settings,audio:'story'},clips:[{id:'f1',start:1,end:1+20/30,label:'非整毫秒原画',audioRole:'original'}]};
+    const fracDraft=await automation.worker({action:'draft',project:fractional,folder:root,ffmpeg});
+    const fracData=JSON.parse(await fs.readFile(path.join(fracDraft.path,'draft_content.json'),'utf8'));
+    assert.equal(fracData.tracks.find(t=>t.name==='原片对白').segments[0].target_timerange.duration,666667);
+  }finally{await fs.rm(root,{recursive:true,force:true});}
+});

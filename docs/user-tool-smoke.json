@@ -1,0 +1,17 @@
+{
+  "model": "small",
+  "device": "cuda",
+  "duration": 12,
+  "segments": 5,
+  "wordSegments": 5,
+  "progress": [
+    "正在加载本地识别模型",
+    "已识别 00:02",
+    "已识别 00:05",
+    "已识别 00:07",
+    "已识别 00:09",
+    "已识别 00:11"
+  ],
+  "localCutDetection": true,
+  "pythonContactSheet": true
+}

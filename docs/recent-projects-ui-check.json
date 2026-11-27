@@ -1,0 +1,17 @@
+{
+  "version": "0.5.5",
+  "builtRenderer": true,
+  "search": true,
+  "scroll": true,
+  "minimumWindowLayout": {
+    "fits": true,
+    "footerVisible": true,
+    "toolbarVisible": true
+  },
+  "openProject": true,
+  "unsavedChangesProtected": true,
+  "newProjectPreservesHistory": true,
+  "removePersists": true,
+  "clearPersists": true,
+  "projectFilesPreserved": true
+}

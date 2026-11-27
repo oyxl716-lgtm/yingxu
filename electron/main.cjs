@@ -1,0 +1,351 @@
+require('./console-pipes.cjs').protectConsolePipes();
+const {app,BrowserWindow,ipcMain,dialog,protocol,Menu,shell,safeStorage}=require('electron');
+const fs=require('node:fs/promises');
+const fsSync=require('node:fs');
+const {createReadStream}=require('node:fs');
+const {Readable}=require('node:stream');
+const path=require('node:path');
+const crypto=require('node:crypto');
+const engine=require('./engine.cjs');
+const automation=require('./automation.cjs');
+const eventPlanner=require('./event-planner.cjs');
+const {concurrent}=require('./concurrent.cjs');
+const {settingsStore}=require('./model-settings.cjs');
+const {recentProjects}=require('./recent-projects.cjs');
+const jianying=require('./jianying.cjs');
+
+protocol.registerSchemesAsPrivileged([{scheme:'yingxu-media',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true}}]);
+let win,exportController,toolController,toolStatus,dirty=false,closeApproved=false;
+const modelSettings=()=>settingsStore(path.join(app.getPath('userData'),'model-settings.json'),safeStorage);
+const analysisCache=()=>path.join(app.getPath('userData'),'analysis');
+const modelsDir=()=>path.join(app.getPath('userData'),'models');
+const bundledModelsDir=()=>process.resourcesPath?path.join(process.resourcesPath,'models'):path.join(__dirname,'../build-resources/models');
+const tryFindFfmpeg=()=>{try{return engine.findTool('ffmpeg');}catch{return '';}};
+const UPDATE_REPO='https://github.com/oyxl716-lgtm/yingxu/releases';
+let updateState={status:'idle',currentVersion:app.getVersion(),latestVersion:'',progress:0,message:'',releaseUrl:UPDATE_REPO,manualOnly:false};
+let updaterBound=false;
+const setUpdateState=patch=>{updateState={...updateState,...patch};if(win&&!win.isDestroyed())win.webContents.send('yingxu:update-state',updateState);return updateState;};
+const hasAutoUpdateConfig=()=>app.isPackaged&&Boolean(process.resourcesPath)&&fsSync.existsSync(path.join(process.resourcesPath,'app-update.yml'));
+const compareVersions=(a,b)=>{
+  const pa=String(a||'').replace(/^v/i,'').split('.').map(n=>parseInt(n,10)||0);
+  const pb=String(b||'').replace(/^v/i,'').split('.').map(n=>parseInt(n,10)||0);
+  for(let i=0;i<Math.max(pa.length,pb.length);i++){const d=(pa[i]||0)-(pb[i]||0);if(d)return d;}
+  return 0;
+};
+function ensureUpdater(){
+  if(!hasAutoUpdateConfig())return null;
+  const {autoUpdater}=require('electron-updater');
+  if(!updaterBound){
+    updaterBound=true;
+    autoUpdater.autoDownload=false;
+    autoUpdater.autoInstallOnAppQuit=true;
+    autoUpdater.on('checking-for-update',()=>setUpdateState({status:'checking',progress:0,message:'正在连接 GitHub 检查最新版本…'}));
+    autoUpdater.on('update-available',info=>setUpdateState({status:'available',latestVersion:info.version,manualOnly:false,progress:0,message:`发现新版本 v${info.version}，可以立即下载更新。`}));
+    autoUpdater.on('update-not-available',info=>setUpdateState({status:'latest',latestVersion:info?.version||app.getVersion(),progress:0,message:`当前 v${app.getVersion()} 已是最新版本。`}));
+    autoUpdater.on('download-progress',info=>setUpdateState({status:'downloading',progress:Math.round(info.percent||0)/100,message:`正在下载更新 ${Math.round(info.percent||0)}%`}));
+    autoUpdater.on('update-downloaded',info=>setUpdateState({status:'downloaded',latestVersion:info.version,progress:1,message:`v${info.version} 已下载完成，点击“重启并安装”即可升级。`}));
+    autoUpdater.on('error',err=>setUpdateState({status:'error',progress:0,message:`检查或下载更新失败：${err?.message||'网络异常'}`}));
+  }
+  return autoUpdater;
+}
+async function toolTask(label,fn){
+  if(toolController||exportController)throw new Error('已有任务正在运行，请等待完成或取消。');
+  toolController=new AbortController();
+  const onProgress=data=>{if(!win.isDestroyed())win.webContents.send('yingxu:tool-progress',{...data,label:data.label||label});};
+  try{return await fn({signal:toolController.signal,onProgress});}finally{toolController=null;}
+}
+const mediaPaths=new Map();
+const cache=()=>path.join(app.getPath('userData'),'thumbnails');
+let recentStore;
+const recent=()=>recentStore??=recentProjects(app.getPath('userData'));
+const remember=async(file,name)=>{
+  await recent().remember(file,name);
+  await fs.writeFile(path.join(app.getPath('userData'),'last-project.json'),JSON.stringify({path:file}));
+};
+function mediaUrl(file){const key=crypto.createHash('sha256').update(file).digest('hex');mediaPaths.set(key,file);return `yingxu-media://local/${key}`;}
+async function hydrate(project,{signal}={}){
+  const p=engine.validateProject(project);
+  if(p.source){
+    p.source=await engine.probe(p.source.path);
+    p.source.url=mediaUrl(p.source.path);
+    p.source.posterUrl=mediaUrl(await engine.poster(p.source,p.clips[0]?.start||0,cache(),signal));
+    await concurrent(p.clips,async(clip,_i,taskSignal)=>{clip.posterUrl=mediaUrl(await engine.poster(p.source,clip.start,cache(),taskSignal));},{signal});
+  }
+  if(p.voice){p.voice=await engine.probe(p.voice.path);p.voice.url=mediaUrl(p.voice.path);p.voice.peaks=await engine.waveform(p.voice.path);}
+  if(p.script) p.script=await engine.readScript(p.script.path);
+  for(const kind of ['source','voice'])if(p[kind]){
+    const fp=await automation.fingerprint(p[kind].path);
+    const model=p.analysis?.[kind]?.model||'small';
+    for(const file of [`asr-v${automation.ASR_VERSION}-${fp}-${model}.json`,`asr-${fp}-${model}.json`]){
+      try{const cached=JSON.parse(await fs.readFile(path.join(analysisCache(),file),'utf8'));
+        if(cached.fingerprint===fp&&cached.segments?.some(s=>s.words?.length)){
+          if(!p.analysis?.[kind]||cached.asrVersion===automation.ASR_VERSION){p.analysis={...p.analysis,[kind]:automation.cleanTranscript(cached,p[kind])};}
+          break;
+        }
+      }catch{}
+    }
+  }
+  if(p.analysis)for(const kind of ['source','voice'])if(p.analysis[kind]&&p[kind]&&p.analysis[kind].fingerprint!==await automation.fingerprint(p[kind].path)){p.analysis[kind]=null;delete p.matches;}
+  return p;
+}
+const calls={
+  async setDirty(value){dirty=Boolean(value);return true;},
+  async cancelTool(){toolController?.abort();return true;},
+  async toolsStatus(){
+    const ffmpeg=tryFindFfmpeg();
+    try{return toolStatus={...await automation.worker({action:'status',ffmpeg,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir()}),ffmpeg:Boolean(ffmpeg)};}
+    catch(error){return {asr:false,draft:false,ffmpeg:Boolean(ffmpeg),models:[],missingModels:['tiny','small','large-v3'],error:error.message};}
+  },
+  async downloadModel(modelName){
+    return toolTask(`正在下载 ${modelName} 识别模型`,task=>automation.worker({action:'download_model',model:modelName,ffmpeg:tryFindFfmpeg(),modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir()},task));
+  },
+  async getModelSettings(){return modelSettings().publicSettings();},
+  async saveModelSettings(input){return modelSettings().save(input);},
+  async testModel(){return toolTask('测试模型连接',async options=>{await automation.chat(await modelSettings().privateSettings(),[{role:'user',content:'请只回复：连接成功'}],options);return {connected:true};});},
+  async transcribe(project,kind,options={}){
+    if(!['source','voice'].includes(kind))throw new Error('识别素材类型无效。');
+    const p=engine.validateProject(project);
+    return toolTask('正在识别',async task=>{
+      const analysis=await automation.transcribe(p[kind],analysisCache(),{...task,model:options.model||'small',device:options.device||'auto',modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir()});
+      return analysis;
+    });
+  },
+  async match(project){
+    const p=engine.validateProject(project);
+    for(const kind of ['source','voice'])if(!p.analysis?.[kind]||p.analysis[kind].fingerprint!==await automation.fingerprint(p[kind].path))throw new Error('素材已变化，请重新识别原片和配音。');
+    return automation.matchProject(p);
+  },
+  async autoMatch(project,options={}){
+    let p=engine.validateProject(project);
+    if(!p.source||!p.voice)throw new Error('请先导入原片和解说配音。');
+    return toolTask('自动匹配画面',async task=>{
+      const config=options.useModel?await modelSettings().privateSettings():null;
+      if(options.useModel&&(!config.baseUrl||!config.model))throw new Error('请先保存模型配置，或关闭 AI 看图匹配。');
+      for(const [i,kind] of ['source','voice'].entries()){
+        const fp=await automation.fingerprint(p[kind].path);
+        const needAsr=!p.analysis?.[kind]||p.analysis[kind].fingerprint!==fp||p.analysis[kind].model!==(options.model||'small')||!p.analysis[kind].segments.some(s=>s.words?.length)||(kind==='source'&&p.analysis[kind].asrVersion!==automation.ASR_VERSION);
+        if(needAsr){
+          const analysis=await automation.transcribe(p[kind],analysisCache(),{...task,model:options.model||'small',device:options.device||'auto',modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
+            onProgress:event=>task.onProgress({...event,progress:i*.1+(event.progress||0)*.1,label:`${kind==='source'?'原片':'配音'}识别：${event.label}`})});
+          p.analysis={...p.analysis,[kind]:analysis};
+        }
+      }
+      const result=await automation.autoTimeline(p,{...task,
+        arrange:config?rows=>eventPlanner.planRows(p,rows,config,analysisCache(),task):null});
+      if(config&&result.originalDialogue?.skipped>0){
+        try{
+          task.onProgress({progress:.89,label:'正在用模型补检未命中的原画对白'});
+          const recovered=await require('./original-dialogue.cjs').restoreDialogueWithModel(result.project,automation.chat,config,{signal:task.signal});
+          result.project=engine.validateProject(recovered.project);
+          result.originalDialogue={inserted:recovered.inserted,skipped:recovered.skipped};
+        }catch(error){if(task.signal.aborted)throw error;}
+      }
+      task.onProgress({progress:.92,label:'生成时间线和镜头缩略图'});
+      result.project=await hydrate(result.project,{signal:task.signal});
+      if(task.signal.aborted)throw new Error('已取消任务');
+      const recovery=path.join(app.getPath('userData'),'recovery');await fs.mkdir(recovery,{recursive:true});
+      result.recoveryPath=path.join(recovery,`自动匹配-${Date.now()}.yingxu`);
+      await engine.saveProject(result.project,result.recoveryPath);
+      await remember(result.recoveryPath,result.project.name);
+      return result;
+    });
+  },
+  async searchCandidates(project,text,duration){
+    const p=engine.validateProject(project);if(!p.analysis?.source)throw new Error('请先识别原片对白。');
+    return automation.rank(String(text).slice(0,3000),p.analysis.source.segments,p.source.duration,Math.max(1,Math.min(30,Number(duration)||6)));
+  },
+  async candidatePosters(project,row){
+    const p=engine.validateProject(project);if(!p.source)return [];
+    return Promise.all((row?.candidates||[]).slice(0,4).map(async c=>{if(!Number.isFinite(c.start)||c.start<0||c.start>=p.source.duration)return null;return mediaUrl(await engine.poster(p.source,c.start,cache()));}));
+  },
+  async reviewCandidates(project,row){const p=engine.validateProject(project);return toolTask('正在复核画面',async options=>automation.reviewCandidates(p,row,await modelSettings().privateSettings(),cache(),options));},
+  async applyMatches(project){const p=engine.validateProject(project);return hydrate(automation.buildTimeline(p,p.matches));},
+  async restoreDialogue(project){
+    const p=engine.validateProject(project);if(p.script)p.script=await engine.readScript(p.script.path);
+    if(p.source&&p.analysis?.source?.asrVersion!==automation.ASR_VERSION){
+      const model=p.analysis?.source?.model||'small';
+      p.analysis={...p.analysis,source:await toolTask('正在补全原片对白识别',task=>automation.transcribe(p.source,analysisCache(),{...task,model,device:'auto',modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir()}))};
+    }
+    const dialogue=require('./original-dialogue.cjs');
+    let result=dialogue.restoreDialogue(p);
+    const usedAi=p.matches?.some(m=>m.review||m.candidates?.some(c=>c.method==='semantic'));
+    if(result.skipped>0&&usedAi){
+      try{
+        const config=await modelSettings().privateSettings();
+        if(config?.baseUrl&&config?.model)result=await dialogue.restoreDialogueWithModel(p,automation.chat,config);
+      }catch{}
+    }
+    return {...result,project:await hydrate(engine.validateProject(result.project))};
+  },
+  async registerDraft(folder){
+    if(typeof folder!=='string'||!path.isAbsolute(folder))throw new Error('草稿路径无效。');
+    const state=jianying.detectJianyingProcesses(jianying.tasklist());
+    if(state.running)throw new Error(state.reason);
+    const registry=path.join(process.env.LOCALAPPDATA||path.join(app.getPath('home'),'AppData/Local'),'JianyingPro/User Data/Projects/com.lveditor.draft/root_meta_info.json');
+    await automation.registerDraft(folder,registry);
+    try{await automation.registerDraft(folder,path.join(path.dirname(folder),'root_meta_info.json'));}catch{}
+    return {registered:true};
+  },
+  async exportDraft(project){
+    const p=engine.validateProject(project);if(!p.clips.length)throw new Error('请先添加画面片段。');
+    if(['voice','story'].includes(p.settings.audio)&&!p.voice)throw new Error('请先导入配音。');
+    return toolTask('正在导出到剪映',options=>jianying.exportToJianying({
+      localAppData:process.env.LOCALAPPDATA||path.join(app.getPath('home'),'AppData/Local'),
+      generate:folder=>automation.worker({action:'draft',project:p,folder,ffmpeg:engine.findTool('ffmpeg')},options),
+      register:automation.registerDraft,
+    }));
+  },
+  async finishClose(){dirty=false;closeApproved=true;win.close();return true;},
+  async environment(){let available=true;try{engine.findTool('ffmpeg');engine.findTool('ffprobe');}catch{available=false;}return{ffmpeg:available,version:app.getVersion(),projectDir:app.getPath('documents')};},
+  async bootstrap(){
+    try{const recent=JSON.parse(await fs.readFile(path.join(app.getPath('userData'),'last-project.json'),'utf8'));return {project:await hydrate(await engine.loadProject(recent.path)),path:recent.path};}catch{}
+    try{return {project:await calls.demo(),path:null};}catch{return {project:engine.freshProject(),path:null};}
+  },
+  async demo(){
+    const p=await engine.importFolder('D:/海棠依旧/第5集');
+    p.name='海棠依旧 · 第5集';p.demo=true;
+    p.clips=[{id:engine.id(),start:2141.6,end:2146.25,label:'开场 · 一身军装'},
+      {id:engine.id(),start:2155,end:2162.86,label:'人物反应'},
+      {id:engine.id(),start:392,end:397.62,label:'西花厅 · 赴宴'}];
+    const hydrated=await hydrate(p);hydrated.demo=true;return hydrated;
+  },
+  async newProject(){return engine.freshProject();},
+  async recentProjects(){return recent().list();},
+  async removeRecentProject(file){await recent().remove(file);return recent().list();},
+  async clearRecentProjects(){await recent().clear();return [];},
+  async openRecentProject(file){
+    if(toolController||exportController)throw new Error('请先等待当前任务完成，或取消任务。');
+    const item=(await recent().list()).find(item=>item.path===file);
+    if(!item)throw new Error('该项目已从最近列表移除，请使用“打开项目”重新选择。');
+    if(!item.available)throw new Error('项目文件已移动或删除，请使用“打开项目”选择新的位置。');
+    const project=await hydrate(await engine.loadProject(item.path));
+    await remember(item.path,project.name);return {project,path:item.path};
+  },
+  async importFolder(){const r=await dialog.showOpenDialog(win,{title:'选择原片、文案和配音所在的文件夹',properties:['openDirectory']});return r.canceled?null:hydrate(await engine.importFolder(r.filePaths[0]));},
+  async importFile(kind,current,explicitPath){
+    if(!['source','voice','script'].includes(kind))throw new Error('不支持的素材类型。');
+    const extensions=kind==='source'?engine.VIDEO:kind==='voice'?engine.AUDIO:engine.TEXT;
+    let file=explicitPath;
+    if(!file){const result=await dialog.showOpenDialog(win,{title:{source:'选择原片',voice:'选择配音',script:'选择文案'}[kind],properties:['openFile'],filters:[{name:'支持的文件',extensions:extensions.map(e=>e.slice(1))}]});if(result.canceled)return null;file=result.filePaths[0];}
+    if(!extensions.includes(path.extname(file).toLowerCase()))throw new Error('不支持此文件格式。');
+    const p=engine.validateProject(current);
+    if(p.analysis&&['source','voice'].includes(kind))p.analysis[kind]=null;
+    delete p.matches;
+    if(kind==='script')p.script=await engine.readScript(file);
+    else p[kind]=await engine.probe(file);
+    if(kind==='source'){
+      if(p.source.kind!=='video')throw new Error('请选择视频文件。');
+      p.clips=[{id:engine.id(),start:0,end:Math.min(15,p.source.duration),label:'片段 01'}];
+      if(p.name==='未命名项目')p.name=path.parse(file).name;
+    }
+    return hydrate(p);
+  },
+  async save(project,file){
+    const p=engine.validateProject(project);
+    if(!file){const r=await dialog.showSaveDialog(win,{title:'保存映序项目',defaultPath:path.join(app.getPath('documents'),p.name.replace(/[<>:"/\\|?*]/g,'_')+'.yingxu'),filters:[{name:'映序项目',extensions:['yingxu']}]});if(r.canceled)return null;file=r.filePath;}
+    if(!path.isAbsolute(file)||path.extname(file)!=='.yingxu')throw new Error('请选择 .yingxu 项目文件。');
+    const result=await engine.saveProject(p,file);await remember(file,p.name);dirty=false;return result;
+  },
+  async open(){const r=await dialog.showOpenDialog(win,{title:'打开映序项目',properties:['openFile'],filters:[{name:'映序项目',extensions:['yingxu']}]});if(r.canceled)return null;const file=r.filePaths[0];const project=await hydrate(await engine.loadProject(file));await remember(file,project.name);return {project,path:file};},
+  async export(project){
+    if(exportController||toolController)throw new Error('已有任务正在运行。');
+    const p=engine.validateProject(project);
+    if(!p.clips.length)throw new Error('请先添加画面片段。');
+    const r=await dialog.showSaveDialog(win,{title:'导出试剪视频',defaultPath:path.join(app.getPath('videos'),p.name.replace(/[<>:"/\\|?*]/g,'_')+'_试剪.mp4'),filters:[{name:'MP4 视频',extensions:['mp4']}]});
+    if(r.canceled)return null;
+    const output=r.filePath;
+    if(path.resolve(output).toLowerCase()===path.resolve(p.source.path).toLowerCase())throw new Error('请使用其他文件名，不能覆盖原片。');
+    exportController=new AbortController();
+    try{return await engine.exportVideo(p,output,{signal:exportController.signal,onProgress:data=>{if(!win.isDestroyed())win.webContents.send('yingxu:progress',data);}});}finally{exportController=null;}
+  },
+  async cancelExport(){exportController?.abort();return true;},
+  async reveal(file){if(typeof file!=='string'||!path.isAbsolute(file))throw new Error('路径无效。');shell.showItemInFolder(file);},
+  async getUpdateState(){return updateState;},
+  async checkUpdates(){
+    const updater=ensureUpdater();
+    if(updater){
+      try{await updater.checkForUpdates();return updateState;}
+      catch(err){return setUpdateState({status:'error',message:`检查更新失败：${err?.message||'网络异常'}`});}
+    }
+    setUpdateState({status:'checking',progress:0,message:'正在连接 GitHub 检查最新版本…'});
+    try{
+      const res=await fetch('https://api.github.com/repos/oyxl716-lgtm/yingxu/releases/latest',{headers:{'User-Agent':'yingxu-desktop'},signal:AbortSignal.timeout(12000)});
+      if(res.status===404)return setUpdateState({status:'latest',latestVersion:app.getVersion(),manualOnly:true,message:`GitHub 仓库暂无已发布 Release，当前 v${app.getVersion()} 已是最新。`});
+      if(!res.ok)throw new Error(`HTTP ${res.status}`);
+      const data=await res.json();
+      const latest=String(data.tag_name||'').replace(/^v/i,'');
+      if(latest&&compareVersions(latest,app.getVersion())>0){
+        return setUpdateState({status:'available',latestVersion:latest,manualOnly:true,releaseUrl:data.html_url||UPDATE_REPO,message:`发现新版本 v${latest}，点击打开 GitHub 下载新版安装包。`});
+      }
+      return setUpdateState({status:'latest',latestVersion:latest||app.getVersion(),manualOnly:true,message:`当前 v${app.getVersion()} 已是最新版本。`});
+    }catch(err){
+      return setUpdateState({status:'error',message:`无法连接 GitHub 检查更新：${err?.message||'网络异常'}`});
+    }
+  },
+  async downloadUpdate(){
+    const updater=ensureUpdater();
+    if(updater&&!updateState.manualOnly){
+      setUpdateState({status:'downloading',progress:0,message:'正在准备下载更新…'});
+      await updater.downloadUpdate();
+      return updateState;
+    }
+    await shell.openExternal(updateState.releaseUrl||UPDATE_REPO);
+    return updateState;
+  },
+  async installUpdate(){
+    const updater=ensureUpdater();
+    if(!updater)throw new Error('请从安装包版运行自动安装。');
+    closeApproved=true;
+    updater.quitAndInstall();
+    return true;
+  },
+};
+
+async function createWindow(){
+  protocol.handle('yingxu-media',async request=>{
+    const key=new URL(request.url).pathname.slice(1),file=mediaPaths.get(key);
+    if(!file)return new Response('Not found',{status:404});
+    try{
+      const stat=await fs.stat(file),range=request.headers.get('Range');
+      const ext=path.extname(file).toLowerCase();
+      const mime={'.mp4':'video/mp4','.mov':'video/quicktime','.webm':'video/webm','.mkv':'video/x-matroska','.wav':'audio/wav','.mp3':'audio/mpeg','.m4a':'audio/mp4','.jpg':'image/jpeg','.png':'image/png'}[ext]||'application/octet-stream';
+      let start=0,end=stat.size-1,status=200;
+      if(range){const match=/^bytes=(\d+)-(\d*)$/.exec(range);if(!match)return new Response(null,{status:416});start=Number(match[1]);end=match[2]?Math.min(end,Number(match[2])):end;status=206;if(start>end||start>=stat.size)return new Response(null,{status:416});}
+      const headers={'Content-Type':mime,'Content-Length':String(end-start+1),'Accept-Ranges':'bytes','Cache-Control':'no-store'};
+      if(status===206)headers['Content-Range']=`bytes ${start}-${end}/${stat.size}`;
+      if(request.method==='HEAD')return new Response(null,{status,headers});
+      const stream=createReadStream(file,{start,end});request.signal.addEventListener('abort',()=>stream.destroy(),{once:true});
+      return new Response(Readable.toWeb(stream),{status,headers});
+    }catch{return new Response('Media unavailable',{status:404});}
+  });
+  win=new BrowserWindow({width:1480,height:960,minWidth:1120,minHeight:760,backgroundColor:'#0b0c0f',title:'映序 · 影视解说工作台',
+    icon:path.join(__dirname,'../assets/icon.ico'),autoHideMenuBar:true,
+    webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+  win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+  win.webContents.on('will-navigate',event=>event.preventDefault());
+  const menu=Menu.buildFromTemplate([{label:'项目',submenu:[{label:'新建项目',accelerator:'CmdOrCtrl+N',click:()=>win.webContents.send('yingxu:command','new')},{label:'打开项目',accelerator:'CmdOrCtrl+O',click:()=>win.webContents.send('yingxu:command','open')},{label:'最近项目',click:()=>win.webContents.send('yingxu:command','recent')},{label:'保存项目',accelerator:'CmdOrCtrl+S',click:()=>win.webContents.send('yingxu:command','save')},{type:'separator'},{role:'quit',label:'退出映序'}]},{label:'视图',submenu:[{role:'resetZoom',label:'实际大小'},{role:'togglefullscreen',label:'全屏'}]}]);
+  Menu.setApplicationMenu(menu);
+  ipcMain.handle('yingxu:call',async(event,name,...args)=>{
+    if(event.sender!==win.webContents||!Object.hasOwn(calls,name))throw new Error('此操作不可用。');
+    try{return {ok:true,value:await calls[name](...args)};}catch(error){return {ok:false,error:error.message};}
+  });
+  if(process.env.YINGXU_DEV_URL)await win.loadURL(process.env.YINGXU_DEV_URL);
+  else await win.loadFile(path.join(__dirname,'../dist/index.html'));
+  win.on('close',event=>{
+    if(closeApproved)return;
+    if(toolController){const result=dialog.showMessageBoxSync(win,{type:'question',buttons:['继续任务','取消任务并退出'],defaultId:0,cancelId:0,message:'识别或导出任务正在运行，是否退出？'});if(result===0){event.preventDefault();return;}toolController.abort();}
+    if(exportController){const result=dialog.showMessageBoxSync(win,{type:'question',buttons:['继续导出','取消导出并退出'],defaultId:0,cancelId:0,message:'视频正在导出，是否退出？'});if(result===0){event.preventDefault();return;}exportController.abort();}
+    if(dirty){
+      event.preventDefault();
+      const result=dialog.showMessageBoxSync(win,{type:'question',buttons:['返回编辑','保存后退出','不保存退出'],defaultId:0,cancelId:0,message:'当前项目有未保存的修改。',detail:'保存项目后，可以继续调整片段和画布设置。'});
+      if(result===2){closeApproved=true;win.close();}
+      else if(result===1)win.webContents.send('yingxu:command','saveAndClose');
+    }
+  });
+}
+if(!app.requestSingleInstanceLock())app.quit();
+else{
+  app.on('second-instance',()=>{if(win){if(win.isMinimized())win.restore();win.focus();}});
+  app.whenReady().then(createWindow).catch(error=>{dialog.showErrorBox('映序启动失败',error.message);app.quit();});
+}
+app.on('window-all-closed',()=>app.quit());

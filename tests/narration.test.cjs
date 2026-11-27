@@ -1,0 +1,33 @@
+const {test}=require('node:test'),assert=require('node:assert/strict'),path=require('node:path');
+const n=require('../electron/narration.cjs'),a=require('../electron/automation.cjs'),e=require('../electron/engine.cjs');
+test('visual action lookup uses the action scene itself, not the preceding dialogue window',()=>{
+  const scene=require('../electron/scene-index.cjs');
+  const p={source:{duration:100},analysis:{scenes:[
+    {start:10,end:13,description:'坐在桌前',people:[],actions:[],objects:[]},
+    {start:13,end:16,description:'抬手指门',people:[],actions:[],objects:[]},
+    {start:16,end:20,description:'当场脱下军装',people:[],actions:['脱下军装'],objects:['军装']}]}};
+  const result=scene.sceneCandidates(p,{text:'脱下军装',voiceStart:0,voiceEnd:3});
+  assert.equal(result[0].start,16);assert.equal(result[0].end,19);
+});
+test('script action changes follow recorded words instead of fixed-length ASR chunks',()=>{
+  const voice={path:path.resolve('voice.wav'),duration:9,segments:[{start:0,end:8.9,text:'说话间其余几位被点名的同志陆续到齐他们走进会议室',words:[
+    {start:0,end:.8,text:'说话间'},{start:.8,end:2,text:'其余几位'},{start:2,end:3,text:'被点名的'},
+    {start:3,end:4.2,text:'同志陆续到齐'},{start:4.7,end:5.2,text:'他们'},{start:5.2,end:8.9,text:'走进会议室'}]}]};
+  const script={text:'说话间，其余几位被点名的同志陆续到齐。\n他们走进会议室。'};
+  const rows=n.alignNarration(voice,script);
+  assert.equal(rows.length,2);assert.equal(rows[0].voiceEnd,4.2);assert.equal(rows[1].voiceStart,4.2);
+  assert.ok(rows[0].voiceEnd<voice.segments[0].end);assert.ok(rows.every(r=>r.boundaryMethod==='word-aligned'&&r.scriptAligned));
+  const p=e.freshProject();p.source={path:path.resolve('source.mp4'),duration:200};p.voice=voice;p.analysis={source:{path:p.source.path,segments:[{start:0,end:3,text:'到齐'}]},voice};
+  p.matches=rows.map((r,i)=>({...r,confirmed:true,selected:0,candidates:[{start:20+i*10,end:40+i*10}]}));
+  const timeline=a.buildTimeline(p,p.matches);
+  assert.equal(n.auditTimeline(timeline).frames,270);
+  assert.equal(timeline.matches[0].speechEnd,4.2);
+  assert.equal(timeline.analysis.voice.segments[0].words.length,6);
+  timeline.clips[0].end+=1/30;assert.throws(()=>n.auditTimeline(timeline),/未对齐/);
+});
+test('failed intermediate AI review never silently replaces the project with local guesses',async()=>{
+  const p=e.freshProject();p.source={path:path.resolve('source.mp4'),duration:100};p.voice={path:path.resolve('voice.wav'),duration:9};
+  p.analysis={source:{path:p.source.path,segments:[{start:20,end:24,text:'到齐进屋'}]},voice:{...p.voice,segments:[{start:0,end:3,text:'大家到齐'},{start:3,end:6,text:'进屋开会'},{start:6,end:9,text:'会议结束'}]}};
+  let calls=0;await assert.rejects(a.autoTimeline(p,{review:async()=>{if(++calls===2)throw new Error('429');return {index:0};}}),/429.*原时间线已保留/);
+  assert.equal(calls,2);assert.deepEqual(p.clips,[]);
+});

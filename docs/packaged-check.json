@@ -1,0 +1,29 @@
+{
+  "version": "0.5.9",
+  "bundledWorker": true,
+  "asr": true,
+  "draft": true,
+  "models": [
+    "tiny",
+    "small",
+    "large-v3"
+  ],
+  "sourceSegments": 980,
+  "matchingRows": 180,
+  "timelineSeconds": 417.0333333333345,
+  "narrationSeconds": 417.0333333333345,
+  "voiceSeconds": 417.024,
+  "originalDialogueRestoration": true,
+  "sharedAudioPlanIncluded": true,
+  "windowsKeyEncryption": true,
+  "legacyKeyCompatibility": true,
+  "existingKeyReadable": true,
+  "brokenPipeGuard": true,
+  "excludedPreviewMedia": true,
+  "recentProjects": true,
+  "removeHistoryPreservesProject": true,
+  "jianyingTrayDetection": true,
+  "automaticJianyingDestination": true,
+  "noJianyingFolderPicker": true,
+  "currentRendererBundled": true
+}

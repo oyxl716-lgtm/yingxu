@@ -1,0 +1,63 @@
+{
+  "projectInfo": {
+    "name": "第5集",
+    "clipCount": 180,
+    "assets": {
+      "source": true,
+      "voice": true,
+      "script": true
+    },
+    "mediaExist": {
+      "source": true,
+      "voice": true
+    },
+    "analysis": {
+      "sourceSegments": 980,
+      "sourceWordSegments": 980,
+      "voiceSegments": 210,
+      "voiceWordSegments": 210
+    }
+  },
+  "pythonStatus": {
+    "asr": true,
+    "draft": true,
+    "models": [
+      "tiny",
+      "small",
+      "large-v3"
+    ],
+    "python": "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Python\\Python311\\python.exe"
+  },
+  "cacheMatch": {
+    "source": [
+      {
+        "model": "tiny",
+        "exists": false
+      },
+      {
+        "model": "small",
+        "exists": true
+      },
+      {
+        "model": "large-v3",
+        "exists": true
+      }
+    ],
+    "voice": [
+      {
+        "model": "tiny",
+        "exists": false
+      },
+      {
+        "model": "small",
+        "exists": true
+      },
+      {
+        "model": "large-v3",
+        "exists": true
+      }
+    ]
+  },
+  "ffmpeg": true,
+  "ffprobe": true
+}

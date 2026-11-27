@@ -1,0 +1,208 @@
+const {test}=require('node:test'),assert=require('node:assert/strict');
+const fs=require('node:fs/promises'),path=require('node:path'),os=require('node:os');
+const {setTimeout:delay}=require('node:timers/promises');
+const {concurrent}=require('../electron/concurrent.cjs');
+const {groupRows,planRows,enforceContinuity,rangesFrom,chooseScenes,locateGroups,verifyGroup}=require('../electron/event-planner.cjs');
+const a=require('../electron/automation.cjs'),s=require('../electron/scene-index.cjs');
+
+test('two lanes finish out of order but preserve order, and limit one stops new overlapping work',async()=>{
+  let active=0,peak=0;const state={limit:2},starts=[];
+  const output=await concurrent([0,1,2,3,4],async value=>{
+    active++;peak=Math.max(peak,active);starts.push([value,active]);
+    if(value===0){await delay(1);state.limit=1;await delay(40);}else await delay(20);
+    active--;return value*2;
+  },{state});
+  assert.equal(peak,2);assert.deepEqual(output,[0,2,4,6,8]);
+  assert.ok(starts.filter(([i])=>i>1).every(([,count])=>count===1));
+});
+
+test('an API failure cancels the other lane, waits for it, and launches no later jobs',async()=>{
+  const started=[];let drained=false;
+  await assert.rejects(concurrent([0,1,2,3],async(value,_i,signal)=>{
+    started.push(value);
+    if(value===0){await delay(5);throw new Error('401');}
+    try{await delay(1000,undefined,{signal});}finally{drained=true;}
+  }),/401/);
+  assert.deepEqual(started,[0,1]);assert.equal(drained,true);
+});
+
+test('429 notifies the queue to slow down and retries the same request',async()=>{
+  const state={limit:2};let requests=0;
+  const result=await a.chat({baseUrl:'https://example.invalid/v1',model:'test'},[],{
+    onRateLimit:()=>{state.limit=1;},fetchImpl:async()=>{
+      requests++;return requests===1?{ok:false,status:429,headers:{get:()=>'.001'}}:{ok:true,json:async()=>({choices:[{message:{content:'ok'}}]})};
+    }});
+  assert.equal(result,'ok');assert.equal(state.limit,1);assert.equal(requests,2);
+});
+
+test('parallel arrangement still builds the original clause order and exact voice frames',async()=>{
+  const e=require('../electron/engine.cjs'),p=e.freshProject();
+  p.source={path:path.resolve('source.mp4'),duration:100};p.voice={path:path.resolve('voice.wav'),duration:8.1};
+  p.analysis={source:{path:p.source.path,segments:[{start:10,end:20,text:'到齐进屋'}]},voice:{path:p.voice.path,duration:8.1,segments:[
+    {start:0,end:2.2,text:'大家到齐'},{start:2.3,end:5.7,text:'进屋开会'},{start:6,end:8.1,text:'会议结束'}]}};
+  const result=await a.autoTimeline(p,{arrange:async rows=>{
+    await concurrent(rows,async(row,i)=>{await delay((rows.length-i)*3);row.candidates=[{start:10+i*10,end:10+i*10+row.voiceEnd-row.voiceStart}];row.review={index:0,reason:'可见动作'};});
+    return {modelReviewed:rows.length,groups:1};
+  }});
+  assert.deepEqual(result.project.clips.map(clip=>clip.start),[10,20,30]);
+  assert.equal(result.alignment.frames,243);assert.equal(result.workflow.groups,1);
+  assert.deepEqual(p.clips,[]);
+});
+
+test('grouping keeps paragraph context and limits work without changing narration boundaries',()=>{
+  const rows=Array.from({length:9},(_,i)=>({scriptText:i<7?'宴请':'换衣',text:'句'+i,voiceStart:i*2,voiceEnd:i*2+2}));
+  assert.deepEqual(groupRows(rows).map(group=>group.rows.length),[6,1,2]);
+  assert.equal(groupRows(rows).at(-1).rows[0].voiceStart,14);
+  const opening=['就是这么一句感慨，','耿飙二话不说，','脱下了军装。','1949年开国大典刚落幕，','西花厅里的事一件接一件：'];
+  assert.deepEqual(groupRows(opening.map((text,i)=>({text,scriptText:'同一大段文案',voiceStart:i*2,voiceEnd:i*2+2}))).map(group=>group.rows.length),[3,2]);
+});
+
+test('joint planning rejects a backward event jump even if the model accepted all three pictures',()=>{
+  const group={rows:[{text:'将军们来到西花厅。'},{text:'周总理笑着让他刮胡子，'},{text:'干净地接受任务。'}]};
+  const results=[1436,1416,1420].map(start=>({start,accepted:true,reason:'模型接受'}));
+  assert.deepEqual(enforceContinuity(group,results).map(item=>item.accepted),[false,true,true]);
+  const flashback={rows:[{text:'他回想起此前的谈话。'},{text:'回到几天前。'},{text:'早在那时。'}]};
+  assert.ok(enforceContinuity(flashback,results).every(item=>item.accepted));
+});
+
+test('real long event windows remain searchable while invalid source times and duplicate IDs are rejected',()=>{
+  const groups=[{id:0},{id:64}],duration=2676.220998;
+  const value={groups:[{id:0,ranges:[{start:2295.3,end:2332},{start:2553.8,end:2665.5}]},{id:64,ranges:[{start:2551.3,end:2665.5}]}]};
+  assert.deepEqual(rangesFrom(value,groups,duration),value.groups.map(g=>g.ranges));
+  for(const range of [{start:10,end:3000},{start:-1,end:10},{start:20,end:10},{start:NaN,end:20}])
+    assert.equal(rangesFrom({groups:[{id:0,ranges:[range]}]},[{id:0}],duration),undefined);
+  assert.equal(rangesFrom({groups:[value.groups[0],value.groups[0]]},groups,duration),undefined);
+  const scenes=Array.from({length:600},(_,id)=>({id,start:id*4,end:id*4+4}));
+  const selected=chooseScenes({source:{duration},analysis:{source:{segments:[]}}},{rows:[{text:'脱下军装'}]},[{start:0,end:2000}],scenes);
+  assert.equal(selected.length,8);assert.ok(selected.at(-1).start>1800);
+});
+
+test('unreadable location batches split in the same lane, but service failures are not reformatted',async t=>{
+  const groups=Array.from({length:4},(_,id)=>({id:id+10,context:'测试',rows:[{text:'测试'}]}));
+  const project={source:{duration:100},analysis:{source:{segments:[]}}};let calls=0,active=0,peak=0;
+  const mock=t.mock.method(a,'chat',async(_config,messages)=>{
+    calls++;active++;peak=Math.max(peak,active);await delay(2);active--;
+    const batch=JSON.parse(messages[0].content.split('待定位剧情段落：')[1]);
+    return batch.length>2?'这批未完成':JSON.stringify({groups:batch.map(g=>({id:g.id,ranges:[{start:10,end:50}]}))});
+  });
+  assert.equal((await locateGroups(project,groups,{}, {scenes:[]},{})).length,4);
+  assert.equal(calls,4);assert.equal(peak,1);
+  mock.mock.mockImplementation(async()=>{calls++;throw new Error('401');});
+  await assert.rejects(locateGroups(project,groups,{}, {scenes:[]},{}),/401/);assert.equal(calls,5);
+});
+
+test('location checkpoints survive a later visual API failure and are reused without another location request',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-location-checkpoint-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const source=path.join(root,'source.mp4'),voice=path.join(root,'voice.wav');await fs.writeFile(source,'s');await fs.writeFile(voice,'v');
+  await fs.writeFile(path.join(root,`scene-cuts-2-${await a.fingerprint(source)}.json`),JSON.stringify([{id:0,start:0,end:30}]));
+  const project={source:{path:source,duration:30},voice:{path:voice,duration:2},script:{text:'A'},analysis:{source:{model:'small',segments:[]},voice:{model:'small'}}};
+  const rows=[{text:'进门。',scriptText:'A',voiceStart:0,voiceEnd:2,candidates:[]}];
+  t.mock.method(s,'contact',async()=>({type:'image_url',image_url:{url:'data:image/jpeg;base64,test'}}));
+  let locations=0,fail=true;
+  t.mock.method(a,'chat',async(_config,messages)=>{
+    const content=messages[0].content,text=typeof content==='string'?content:content[0].text;
+    if(typeof content==='string'){locations++;return '{"groups":[{"id":0,"ranges":[{"start":0,"end":30}]}]}';}
+    if(fail)throw new Error('模拟视觉接口中断');
+    if(text.startsWith('你在剪一条影视解说。'))return '{"results":[{"id":0,"start":10,"confidence":"high","reason":"截图中可见进门"}]}';
+    throw new Error('unexpected review request');
+  });
+  const config={baseUrl:'https://example.invalid',model:'test'};
+  await assert.rejects(planRows(project,rows,config,root),/模拟视觉接口中断/);
+  assert.equal(locations,1);assert.equal(rows[0].review,undefined);
+  fail=false;await planRows(project,rows,config,root);assert.equal(locations,1);assert.equal(rows[0].review.index,0);
+});
+
+test('joint review keeps valid decisions and retries only missing or duplicate shot IDs',async t=>{
+  const project={source:{duration:100}},group={context:'同一场戏',rows:Array.from({length:4},(_,i)=>({text:`解说${i}`,voiceEnd:(i+1)*2}))};
+  t.mock.method(s,'contact',async(_project,frames)=>({type:'image_url',image_url:{url:'data:image/jpeg;base64,test'},labels:frames.map(frame=>frame.label)}));
+  const checked=[];
+  t.mock.method(a,'chat',async(_config,messages)=>{
+    const text=messages[0].content[0].text;
+    const rows=JSON.parse(text.split('待核验：')[1]);checked.push(rows.map(row=>row.id));
+    if(checked.length===1)return JSON.stringify({results:[
+      {id:1,accepted:false,reason:'动作没有出现'},
+      {id:2,accepted:true,reason:'正在脱下外套'},
+      {id:3,accepted:true,reason:'有画面证据'},
+      {id:3,accepted:true,reason:'重复编号'},
+      {id:99,accepted:true,reason:'不属于本组'}
+    ]});
+    return JSON.stringify({results:rows.map(row=>({id:row.id,accepted:true,reason:'补核后可见'}))});
+  });
+  const results=await verifyGroup(project,group,[10,20,30,40],{},'cache',{});
+  assert.deepEqual(checked,[[0,1,2,3],[0,3]]);
+  assert.deepEqual(results.map(item=>item.accepted),[true,false,true,true]);
+  assert.equal(results[1].reason,'动作没有出现');
+});
+
+test('malformed visual review becomes an unverified transition without aborting its group',async t=>{
+  const project={source:{duration:100}},group={context:'一场戏',rows:[{text:'他说话',voiceEnd:5},{text:'他起身',voiceEnd:10}]};
+  t.mock.method(s,'contact',async()=>({type:'image_url',image_url:{url:'data:image/jpeg;base64,test'}}));
+  let calls=0;
+  t.mock.method(a,'chat',async()=>{calls++;return '{"results":[';});
+  const results=await verifyGroup(project,group,[10,20],{},'cache',{});
+  assert.equal(calls,4);
+  assert.deepEqual(results.map(item=>item.accepted),[false,false]);
+  assert.ok(results.every(item=>item.reason.includes('无法核验')));
+});
+
+test('a group with repeated malformed targeted-review replies completes as a cached transition',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-bad-review-cache-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const source=path.join(root,'source.mp4'),voice=path.join(root,'voice.wav');await fs.writeFile(source,'source');await fs.writeFile(voice,'voice');
+  await fs.writeFile(path.join(root,`scene-cuts-2-${await a.fingerprint(source)}.json`),JSON.stringify([{id:0,start:0,end:30}]));
+  const project={source:{path:source,duration:30},voice:{path:voice,duration:2},script:{text:'同一段'},analysis:{source:{model:'small',segments:[]},voice:{model:'small'}}};
+  const rows=[{text:'进门。',scriptText:'同一段',voiceStart:0,voiceEnd:2,candidates:[]}];
+  t.mock.method(s,'contact',async()=>({type:'image_url',image_url:{url:'data:image/jpeg;base64,test'}}));
+  let verifyCalls=0;
+  t.mock.method(a,'chat',async(_config,messages)=>{
+    const content=messages[0].content,text=typeof content==='string'?content:content[0].text;
+    if(text.startsWith('你是影视解说剪辑师。先按'))return '{"groups":[{"id":0,"ranges":[{"start":0,"end":30}]}]}';
+    if(text.startsWith('你在剪一条影视解说。'))return '{"results":[{"id":0,"start":10,"confidence":"low","reason":"动作细节看不清"}]}';
+    verifyCalls++;return '{"results":[';
+  });
+  const config={baseUrl:'https://example.invalid',model:'test'};
+  const result=await planRows(project,rows,config,root);
+  assert.equal(result.groups,1);assert.equal(verifyCalls,8);
+  assert.equal(rows[0].review.index,-1);assert.equal(rows[0].candidates[0].start,10);
+  const cached=await planRows(project,rows,config,root);
+  assert.equal(cached.cachedGroups,1);assert.equal(verifyCalls,8);
+});
+
+test('targeted planning uses two lanes, no full visual indexing, and resumes completed groups without API calls',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-parallel-plan-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const source=path.join(root,'source.mp4'),voice=path.join(root,'voice.wav');await fs.writeFile(source,'source');await fs.writeFile(voice,'voice');
+  const fp=await a.fingerprint(source);
+  await fs.writeFile(path.join(root,`scene-cuts-2-${fp}.json`),JSON.stringify(Array.from({length:10},(_,id)=>({id,start:id*10,end:id*10+10}))));
+  const project={source:{path:source,duration:100},voice:{path:voice,duration:8},script:{text:'A\nB'},analysis:{source:{model:'small',segments:[{start:20,end:30,text:'握手换衣服'}]},voice:{model:'small'}}};
+  const rows=Array.from({length:4},(_,i)=>({text:'句子'+i,scriptText:i<2?'A':'B',voiceStart:i*2,voiceEnd:i*2+2,candidates:[{start:20,end:22}]}));
+  const frameBatches=[];
+  t.mock.method(s,'contact',async(_project,frames)=>{frameBatches.push(frames);return {type:'image_url',image_url:{url:'data:image/jpeg;base64,test'}};});
+  t.mock.method(a,'worker',async()=>{throw new Error('should not rebuild the full source index');});
+  let active=0,peak=0,calls=0,rejectOnce=true;
+  t.mock.method(a,'chat',async(config,messages)=>{
+    active++;peak=Math.max(peak,active);calls++;await delay(8);active--;
+    const content=messages[0].content,text=typeof content==='string'?content:content[0].text;
+    if(text.startsWith('你是影视解说剪辑师。先按'))return JSON.stringify({groups:JSON.parse(text.split('待定位剧情段落：')[1]).map(group=>({id:group.id,ranges:[{start:10,end:50}]}))});
+    if(text.startsWith('你在剪一条影视解说。')){
+      const rows=JSON.parse(text.split('解说：')[1].split('\n镜头：')[0]);
+      const isRejected=config.model==='recovery-test'&&text.includes('段落：A')&&rejectOnce;
+      if(isRejected)rejectOnce=false;
+      return JSON.stringify({results:rows.map(row=>({id:row.id,start:(text.includes('段落：A')?20:30)+row.id*2,confidence:isRejected&&row.id===0?'low':'high',reason:'在所选原片画面中找到对应动作'}))});
+    }
+    const ids=JSON.parse(text.split('待核验：')[1]).map(row=>row.id);
+    return JSON.stringify({results:ids.map(id=>({id,accepted:!(config.model==='recovery-test'&&text.includes('段落：A')&&id===0),reason:'画面中可见对应动作'}))});
+  });
+  const config={baseUrl:'https://example.invalid',model:'test'};
+  const result=await planRows(project,rows,config,root);
+  assert.equal(result.groups,2);assert.equal(result.fullIndexRequired,false);assert.equal(peak,2);assert.equal(calls,3);
+  assert.deepEqual(frameBatches.map(frames=>frames.length).sort(),[12,12]);
+  assert.deepEqual(rows.map(row=>row.candidates[0].start),[20,22,30,32]);
+  assert.ok(rows.every(row=>row.review.index===0));
+  const cached=await planRows(project,rows,config,root);
+  assert.equal(cached.cachedGroups,2);assert.equal(calls,3);
+  const recovered=await planRows(project,rows,{...config,model:'recovery-test'},root);
+  assert.equal(recovered.recovered,1);assert.ok(rows.every(row=>row.review.index===0));
+  assert.equal(calls,9,'only the uncertain clause receives targeted review and a second scene search');
+});

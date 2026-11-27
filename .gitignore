@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dist-installer/
+build-resources/
+release/
+release-v*/
+workers/__pycache__/
+*.log
+.local/
+*.yingxu
