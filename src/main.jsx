@@ -16,13 +16,13 @@ import {audioPlan} from '../shared/audio-plan.mjs';
 const native=Boolean(window.yingxu);
 const api=async(name,...args)=>{
   if(native){const result=await window.yingxu.call(name,...args);if(!result.ok)throw new Error(result.error);return result.value;}
-  if(name==='environment')return {ffmpeg:true,version:'0.6.1',preview:true};
+  if(name==='environment')return {ffmpeg:true,version:'0.6.2',preview:true};
   if(name==='demo')return fetch('/demo.json').then(r=>{if(!r.ok)throw new Error('示例素材暂不可用，请在桌面版导入素材。');return r.json();});
   if(name==='newProject')return {format:'yingxu-project',version:1,id:crypto.randomUUID(),name:'未命名项目',clips:[],settings:{ratio:'16:9',blackBar:true,barHeight:180,audio:'source'}};
   if(name==='toolsStatus')return {asr:true,draft:true,models:['tiny','small','large-v3'],preview:true};
   if(name==='getModelSettings')return {baseUrl:'',model:'',hasKey:false};
   if(name==='recentProjects')return [];
-  if(name==='getUpdateState')return {status:'idle',currentVersion:'0.6.1',latestVersion:'',progress:0,message:''};
+  if(name==='getUpdateState')return {status:'idle',currentVersion:'0.6.2',latestVersion:'',progress:0,message:''};
   throw new Error('请在映序桌面程序中使用此功能。');
 };
 const time=(seconds=0,precise=false)=>{
@@ -44,7 +44,7 @@ function App(){
   const [workspace,setWorkspace]=useState('editor');
   const [resetSeq,setResetSeq]=useState(0);
   const agentDraftRef=useRef('');
-  const [updateState,setUpdateState]=useState({status:'idle',currentVersion:'0.6.1',latestVersion:'',progress:0,message:''});
+  const [updateState,setUpdateState]=useState({status:'idle',currentVersion:'0.6.2',latestVersion:'',progress:0,message:''});
   const [rename,setRename]=useState(false),[isVoicePlaying,setIsVoicePlaying]=useState(false);
   const [exportMenu,setExportMenu]=useState(false);
   const history=useRef({undo:[],redo:[]}),[historyTick,setHistoryTick]=useState(0),[replaceClipId,setReplaceClipId]=useState(null);
@@ -257,7 +257,7 @@ function App(){
         <button className={`rail-link ${modal==='assets'?'selected':''}`} onClick={()=>setModal('assets')} title="导入素材"><Folder size={20}/><span>素材</span></button>
         <button className={`rail-link ${modal==='script'?'selected':''}`} onClick={()=>setModal('script')} title="查看文案"><FileText size={20}/><span>文案</span></button>
       </div>
-      <div className="rail-bottom"><button className={`rail-link ${modal==='tools'?'selected':''}`} onClick={()=>setModal('tools')} title="工具与设置"><Settings2 size={20}/><span>工具</span></button><span className="rail-version">{env.version||'0.6.1'}</span></div>
+      <div className="rail-bottom"><button className={`rail-link ${modal==='tools'?'selected':''}`} onClick={()=>setModal('tools')} title="工具与设置"><Settings2 size={20}/><span>工具</span></button><span className="rail-version">{env.version||'0.6.2'}</span></div>
     </aside>
 
     <header className="topbar">
@@ -326,7 +326,7 @@ function App(){
           <div className="transport-right"><span className="preview-quality">适应画布</span><IconButton icon={Expand} label="全屏预览" onClick={()=>stage.current?.requestFullscreen?.()}/></div>
         </div>
       </div>
-      <div className="preview-footnote"><span><Keyboard size={13}/><kbd>Space</kbd> 播放 / 暂停</span><span><kbd>I</kbd> 入点 <kbd>O</kbd> 出点</span><button onClick={()=>setModal('tools')}>工具与设置 <span className="tiny-dot"/> v{env.version||'0.6.1'}</button></div>
+      <div className="preview-footnote"><span><Keyboard size={13}/><kbd>Space</kbd> 播放 / 暂停</span><span><kbd>I</kbd> 入点 <kbd>O</kbd> 出点</span><button onClick={()=>setModal('tools')}>工具与设置 <span className="tiny-dot"/> v{env.version||'0.6.2'}</button></div>
     </main>
 
     <aside className="inspector">
@@ -358,7 +358,7 @@ function App(){
       onMatch={()=>openMatching()} onReplace={()=>openMatching(true)} onImport={importFolder}/>
     </>}
 
-    <footer className="statusbar"><span><span className="status-dot"/>{env.ffmpeg?'视频引擎就绪':'正在检查视频引擎'}<span className="status-separator">/</span>{native?'本地桌面版':'浏览器预览'}</span><span>映序 {env.version||'0.6.1'} <span className="status-separator">·</span> 解说剪辑工作台</span></footer>
+    <footer className="statusbar"><span><span className="status-dot"/>{env.ffmpeg?'视频引擎就绪':'正在检查视频引擎'}<span className="status-separator">/</span>{native?'本地桌面版':'浏览器预览'}</span><span>映序 {env.version||'0.6.2'} <span className="status-separator">·</span> 解说剪辑工作台</span></footer>
     {project?.voice&&<audio ref={voicePlayer} src={project.voice.url} onPlay={()=>setIsVoicePlaying(true)} onPause={()=>setIsVoicePlaying(false)} onEnded={()=>setIsVoicePlaying(false)} muted={muted}/>}
     {toast&&<div className={`toast ${toast.type}`} role="status">{toast.type==='error'?<X size={17}/>:<CheckCircle2 size={17}/>}<span>{toast.text}</span><button onClick={()=>setToast(null)} aria-label="关闭提示"><X size={14}/></button></div>}
     {(toolJob?.running||toolJob?.error)&&modal!=='tools'&&<div className={`global-tool-progress ${toolJob.error?'is-error':''}`}>{toolJob.error?<AlertCircle size={17}/>:<LoaderCircle size={17} className="spin"/>}<strong>{toolJob.error?`执行中断：${toolJob.label}`:toolJob.label}</strong><span>{toolJob.error?'已保留已完成进度':`${Math.round((toolJob.progress||0)*100)}%`}</span>{toolJob.running?<button onClick={()=>api('cancelTool')}>取消</button>:<button onClick={()=>setToolJob(null)}>关闭</button>}<div className="progress-track"><span style={{width:`${(toolJob.progress||0)*100}%`}}/></div></div>}

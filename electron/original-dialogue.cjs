@@ -152,6 +152,13 @@ function matchNarrationSlot(rows, rowCursor, nextText) {
   });
 }
 
+function sourceTimedChars(project) {
+  return project.analysis.source.segments.flatMap(segment =>
+    timedCharacters({ duration: project.source.duration, segments: [segment] })
+      .map(c => ({ ...c, segmentStart: segment.start, segmentEnd: segment.end }))
+  );
+}
+
 function restoreDialogue(project, aiHits = null) {
   const parts = parseScript(project.script?.text);
   const quotes = parts.filter(p => p.kind === 'original');
@@ -163,10 +170,7 @@ function restoreDialogue(project, aiHits = null) {
 
   const clips = project.clips.filter(c => c.audioRole !== 'original');
   const rows = project.matches;
-  const chars = project.analysis.source.segments.flatMap(segment =>
-    timedCharacters({ duration: project.source.duration, segments: [segment] })
-      .map(c => ({ ...c, segmentStart: segment.start, segmentEnd: segment.end }))
-  );
+  const chars = sourceTimedChars(project);
 
   const slots = new Map();
   const unmatched = [];
@@ -409,10 +413,30 @@ async function restoreDialogueWithModel(project, chatFn, config, options = {}) {
   return restoreDialogue(project, aiHits);
 }
 
+function collectReservedIntervals(project) {
+  if (!project?.source?.hasAudio || !project?.analysis?.source?.segments?.length) return [];
+  const chars = sourceTimedChars(project);
+  if (!chars.length) return [];
+  const parts = parseScript(project.script?.text);
+  const intervals = [];
+  let cursor = 0;
+  for (const part of parts) {
+    if (part.kind !== 'original') continue;
+    const hit = locateQuote(part.text, chars, cursor);
+    if (!hit) continue;
+    cursor = hit.end;
+    const start = Math.max(0, hit.start - 0.12);
+    const end = Math.min(project.source.duration, hit.end + 0.12);
+    if (end > start) intervals.push({ start, end, text: part.text });
+  }
+  return intervals;
+}
+
 module.exports = {
   parseScript,
   locateQuote,
   restoreDialogue,
   locateUnmatchedWithModel,
-  restoreDialogueWithModel
+  restoreDialogueWithModel,
+  collectReservedIntervals
 };

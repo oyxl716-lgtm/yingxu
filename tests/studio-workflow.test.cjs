@@ -176,6 +176,42 @@ test('concurrent supports 4 parallel lanes and automation.chat retries transient
   assert.equal(tries,3);
 });
 
+test('stabilizeMatches prevents mid-sentence jumps, deduplicates repeats, and avoids reserved 原画 intervals',()=>{
+  const {stabilizeMatches}=require('../electron/event-planner.cjs');
+  const {collectReservedIntervals}=require('../electron/original-dialogue.cjs');
+
+  const project={
+    source:{duration:300,hasAudio:true},
+    script:{text:'第一句开始了，还没说完就结束。\n原画：\n甲：“请您转告我父亲，我一定不给他丢脸。”\n后一句继续推进。'},
+    analysis:{source:{segments:[{start:120,end:126,text:'请您转告我父亲我一定不给他丢脸'}]}},
+  };
+  const reserved=collectReservedIntervals(project);
+  assert.equal(reserved.length,1);
+  assert.ok(reserved[0].start<=120&&reserved[0].end>=126);
+
+  const scenes=[
+    {id:0,start:20,end:35},
+    {id:1,start:50,end:70},
+    {id:2,start:100,end:118},
+    {id:3,start:120,end:128},
+    {id:4,start:140,end:160},
+  ];
+  const rows=[
+    {text:'第一句开始了，',scriptText:'第一句开始了，还没说完就结束。',voiceStart:0,voiceEnd:2,selected:0,candidates:[{start:20,end:22}]},
+    // Same unfinished sentence jumped to 100s -> should continue smoothly at 22s instead!
+    {text:'还没说完就结束。',scriptText:'第一句开始了，还没说完就结束。',voiceStart:2,voiceEnd:5,selected:0,candidates:[{start:100,end:103}]},
+    // New sentence tried repeating 20s and also overlaps earlier; should resolve cleanly without repeating 20..25!
+    {text:'重复尝试。',scriptText:'重复尝试。',voiceStart:5,voiceEnd:8,selected:0,candidates:[{start:20,end:23}]},
+    // Narration colliding with reserved 原画 [120, 126] -> should avoid [120, 126]!
+    {text:'后一句继续推进。',scriptText:'后一句继续推进。',voiceStart:8,voiceEnd:12,selected:0,candidates:[{start:121,end:125},{start:142,end:146}]},
+  ];
+  stabilizeMatches(project,rows,scenes,reserved);
+  assert.equal(rows[0].candidates[rows[0].selected].start,20);
+  assert.equal(rows[1].candidates[rows[1].selected].start,22);
+  assert.ok(rows[2].candidates[rows[2].selected].start>=25,'should advance past [20, 25]');
+  assert.equal(rows[3].candidates[rows[3].selected].start,142,'should choose candidate avoiding reserved 原画');
+});
+
 test('scriptWriter formats placeholders, cleans fences, and handles OpenAI frames flow',async()=>{
   assert.equal(isGoogleOfficial('https://generativelanguage.googleapis.com/v1beta/openai'),true);
   assert.equal(isGoogleOfficial('https://api.openlux.ai/v1'),false);

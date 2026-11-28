@@ -382,6 +382,10 @@ async function autoTimeline(project,{review,locate,recover,arrange,signal,onProg
   if(signal?.aborted)throw new Error('已取消任务');
   if(review&&modelReviewed===0&&modelFailed)throw new Error(`AI 看图失败：${modelError}。原时间线已保留。`);
   connectTransitions(project,rows);
+  if(!arrange){
+    const originalDialogue=require('./original-dialogue.cjs');
+    require('./event-planner.cjs').stabilizeMatches(project,rows,project.analysis?.scenes||[],originalDialogue.collectReservedIntervals(project));
+  }
   const result=buildTimeline({...project,matches:rows},rows);
   if(!result.clips.length)throw new Error('配音太短，无法生成时间线。');
   const alignment=narration.auditTimeline(result);
