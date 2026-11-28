@@ -20,7 +20,7 @@ const api=async(name,...args)=>{
   if(name==='demo')return fetch('/demo.json').then(r=>{if(!r.ok)throw new Error('示例素材暂不可用，请在桌面版导入素材。');return r.json();});
   if(name==='newProject')return {format:'yingxu-project',version:1,id:crypto.randomUUID(),name:'未命名项目',clips:[],settings:{ratio:'16:9',blackBar:true,barHeight:180,audio:'source'}};
   if(name==='toolsStatus')return {asr:true,draft:true,models:['tiny','small','large-v3'],preview:true};
-  if(name==='getModelSettings')return {baseUrl:'',model:'',hasKey:false};
+  if(name==='getModelSettings')return {baseUrl:'',model:'',hasKey:false,chatModels:[],chat:{baseUrl:'',model:'',hasKey:false}};
   if(name==='recentProjects')return [];
   if(name==='getUpdateState')return {status:'idle',currentVersion:'0.6.2',latestVersion:'',progress:0,message:''};
   throw new Error('请在映序桌面程序中使用此功能。');
@@ -273,6 +273,7 @@ function App(){
 
     {workspace==='agent'&&<InspirationAgent api={api} native={native} project={project}
       resetSeq={resetSeq}
+      modelRefreshKey={modal==='tools'?0:1}
       onDraftChange={text=>{agentDraftRef.current=text;}}
       onImportSource={explicitPath=>importFile('source',explicitPath)}
       onProjectChange={p=>{change(p);}}

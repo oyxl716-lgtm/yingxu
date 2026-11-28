@@ -22,6 +22,14 @@ test('silent automatic ASR worker exit retries on CPU and surfaces a second fail
   await assert.rejects(automation.transcribeWorker({action:'asr',device:'cpu'}, {},async()=>{
     throw Object.assign(new Error('Python 找不到识别模型'),{workerSilent:true});
   }),/找不到识别模型/);
+  const cudaCalls=[];
+  const cudaFallback=await automation.transcribeWorker({action:'asr',device:'auto',model:'small'},{},async request=>{
+    cudaCalls.push(request.device);
+    if(cudaCalls.length===1)throw new Error('本地工具没有完成：Library cublas64_12.dll is not found or cannot be loaded');
+    return {device:request.device,segments:[{words:[{text:'正常'}]}]};
+  });
+  assert.deepEqual(cudaCalls,['auto','cpu']);
+  assert.equal(cudaFallback.device,'cpu');
 });
 
 test('dialogue retrieval finds source quote and does not fabricate a hit for absent terms',()=>{
@@ -105,7 +113,22 @@ test('model settings keep key encrypted, preserve or remove it explicitly, and n
     const pub=await store.save({baseUrl:'http://127.0.0.1:1234/v1',model:'test-vision',apiKey:key});
     assert.equal(pub.hasKey,true);assert.equal(pub.apiKey,undefined);assert.ok(!(await fs.readFile(file,'utf8')).includes(key));
     await store.save({...pub,model:'other',apiKey:''});assert.equal((await store.privateSettings()).apiKey,key);
-    await store.save({...pub,clearKey:true});assert.equal((await store.privateSettings()).apiKey,'');
+    const withChatModel=await store.save({...pub,model:'gemini-3-flash-preview',apiKey:'',chat:{baseUrl:'',model:'claude-sonnet-4-5',apiKey:''}});
+    assert.equal(withChatModel.chat.model,'claude-sonnet-4-5');
+    assert.equal(withChatModel.chat.hasKey,false);
+    assert.equal(withChatModel.chat.apiKey,undefined);
+    const sameProviderChat=await store.privateChatSettings();
+    assert.equal(sameProviderChat.baseUrl,'http://127.0.0.1:1234/v1');
+    assert.equal(sameProviderChat.model,'claude-sonnet-4-5');
+    assert.equal(sameProviderChat.apiKey,key);
+    const chatKey='chat-only-secret';
+    const separateChat=await store.save({...withChatModel,chatModels:['gemini-4-neon','gpt-6.2-sol'],chat:{baseUrl:'https://chat.example/v1',model:'gpt-5',apiKey:chatKey}});
+    assert.equal(separateChat.chat.hasKey,true);
+    assert.equal(separateChat.chat.apiKey,undefined);
+    assert.deepEqual(separateChat.chatModels,['gemini-4-neon','gpt-6.2-sol']);
+    assert.deepEqual(await store.privateChatSettings(),{baseUrl:'https://chat.example/v1',model:'gpt-5',apiKey:chatKey,isDedicated:true});
+    assert.deepEqual(await store.privateChatSettings('gpt-6.2-sol'),{baseUrl:'http://127.0.0.1:1234/v1',model:'gpt-6.2-sol',apiKey:key,isDedicated:true});
+    await store.save({...pub,clearKey:true,chat:{clearKey:true}});assert.equal((await store.privateSettings()).apiKey,'');
     const unavailable=settingsStore(file,{isAsyncEncryptionAvailable:async()=>false});
     await assert.rejects(unavailable.save({...pub,apiKey:key}),/没有保存/);
   }finally{await fs.rm(folder,{recursive:true,force:true});}
@@ -122,6 +145,50 @@ test('model request uses configured compatible endpoint, rejects errors and supp
   await assert.rejects(automation.chat({baseUrl:'http://localhost/v1',model:'x'},[],{signal:cancel.signal,
     fetchImpl:async(_url,options)=>{options.signal.throwIfAborted();}}),{name:'AbortError'});
   assert.throws(()=>automation.endpoint('file:///secret'),/有效/);
+  const payloads=[];
+  const jsonReply=await automation.chat({baseUrl:'http://localhost:5556/v1',model:'relay-compat',apiKey:'test'},[{role:'user',content:'返回JSON'}],{
+    jsonObject:true,reasoningEffort:'low',
+    fetchImpl:async(_url,options)=>{
+      const body=JSON.parse(options.body);payloads.push(body);
+      if(body.reasoning_effort)return {ok:false,status:400,text:async()=>'unsupported parameter: reasoning_effort'};
+      if(body.response_format)return {ok:false,status:400,text:async()=>'unsupported parameter: response_format'};
+      return {ok:true,json:async()=>({choices:[{message:{content:'{"ok":true}'}}]})};
+    }
+  });
+  assert.equal(jsonReply,'{"ok":true}');
+  assert.deepEqual(payloads.map(p=>[Boolean(p.response_format),p.reasoning_effort||null]),[[true,'low'],[true,null],[false,null]]);
+  payloads.length=0;
+  await automation.chat({baseUrl:'http://localhost:5556/v1',model:'relay-compat',apiKey:'test'},[{role:'user',content:'第二次'}],{
+    jsonObject:true,reasoningEffort:'low',
+    fetchImpl:async(_url,options)=>{payloads.push(JSON.parse(options.body));return {ok:true,json:async()=>({choices:[{message:{content:'{}'}}]})};}
+  });
+  assert.equal(payloads[0].response_format,undefined);assert.equal(payloads[0].reasoning_effort,undefined);
+  const sseUpdates=[];
+  const sseChunks=[
+    'data: {"choices":[{"delta":{"reasoning_content":"思考中"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"你好，"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"世界"}}]}\n\n',
+    'data: [DONE]\n\n',
+  ];
+  const enc=new TextEncoder();
+  const streamText=await automation.chat({baseUrl:'http://localhost:5557/v1',model:'gemini-4-neon',apiKey:'test'},[{role:'user',content:'hi'}],{
+    stream:true,
+    onDelta:d=>sseUpdates.push(d.totalChars),
+    fetchImpl:async()=>({
+      ok:true,
+      headers:{get:name=>name.toLowerCase()==='content-type'?'text/event-stream':''},
+      body:new ReadableStream({
+        start(c){sseChunks.forEach(s=>c.enqueue(enc.encode(s)));c.close();}
+      }),
+    }),
+  });
+  assert.equal(streamText,'你好，世界');
+  assert.deepEqual(sseUpdates,[0,3,5]);
+  assert.equal(automation.modelsEndpoint('https://api.openlux.ai/v1/chat/completions'),'https://api.openlux.ai/v1/models');
+  const fetchedModels=await automation.fetchModels({baseUrl:'https://api.openlux.ai/v1',apiKey:'sk'},{
+    fetchImpl:async()=>({ok:true,json:async()=>({data:[{id:'gpt-6.2-sol'},{id:'gemini-4-neon'},{id:'gpt-6.2-sol'}]})}),
+  });
+  assert.deepEqual(fetchedModels,['gemini-4-neon','gpt-6.2-sol']);
 });
 
 test('editable Jianying draft preserves cuts, voice and black mask without any subtitle or flower materials',async()=>{

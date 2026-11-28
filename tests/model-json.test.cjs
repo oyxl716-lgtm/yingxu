@@ -7,6 +7,7 @@ const automation=require('../electron/automation.cjs'),engine=require('../electr
 test('reads the expected complete JSON object amid examples, code fences and prose',()=>{
   const validate=value=>Array.isArray(value?.scenes)?value.scenes:undefined;
   assert.deepEqual(decode('例子：{"id":0}\n```json\n{"scenes":[{"description":"引号\\\"和}号"}]}\n```\n结束',validate),[{description:'引号"和}号'}]);
+  assert.deepEqual(decode('<think>先思考一下 {"broken": "unclosed quote</think>\n{"scenes":[{"description":"思考后的真实结果"}]}',validate),[{description:'思考后的真实结果'}]);
   assert.throws(()=>decode('{"scenes":[{"id":0}',validate),ModelJsonError);
   assert.throws(()=>decode('{"groups":[]}',validate),/字段、编号或时间范围/);
   assert.throws(()=>decode('不是JSON',validate),/不是完整有效的 JSON/);
@@ -14,11 +15,12 @@ test('reads the expected complete JSON object amid examples, code fences and pro
 });
 
 test('re-asks for invalid structured results and leaves service errors intact',async()=>{
-  const messages=[{role:'user',content:'定位场景'}],counts=[];
-  const result=await requestJson(async(_config,prompt)=>{
-    counts.push(prompt.length);return counts.length===1?'空回复':'{"index":0}';
+  const messages=[{role:'user',content:'定位场景'}],counts=[],seenOpts=[];
+  const result=await requestJson(async(_config,prompt,opts)=>{
+    counts.push(prompt.length);seenOpts.push(opts);return counts.length===1?'空回复':'{"index":0}';
   },{},messages,{label:'核验',validate:value=>value?.index});
   assert.equal(result,0);assert.deepEqual(counts,[1,2]);
+  assert.equal(seenOpts[0].jsonObject,true);assert.equal(seenOpts[0].reasoningEffort,'low');
   let requests=0;
   await assert.rejects(requestJson(async()=>{requests++;throw new Error('401');},{},messages,{label:'核验',validate:value=>value?.index}),/401/);
   assert.equal(requests,1);

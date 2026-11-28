@@ -108,7 +108,13 @@ const calls={
   },
   async getModelSettings(){return modelSettings().publicSettings();},
   async saveModelSettings(input){return modelSettings().save(input);},
-  async testModel(){return toolTask('测试模型连接',async options=>{await automation.chat(await modelSettings().privateSettings(),[{role:'user',content:'请只回复：连接成功'}],options);return {connected:true};});},
+  async fetchAvailableModels(draft={}){
+    const saved=await modelSettings().privateSettings();
+    const baseUrl=String(draft?.baseUrl||'').trim()||saved.baseUrl;
+    const apiKey=String(draft?.apiKey||'').trim()||((!draft?.baseUrl||String(draft.baseUrl).trim()===saved.baseUrl)?saved.apiKey:'');
+    return {models:await automation.fetchModels({baseUrl,apiKey})};
+  },
+  async testModel(target='main'){return toolTask(target==='chat'?'测试对话模型连接':'测试模型连接',async options=>{const cfg=target==='chat'?await modelSettings().privateChatSettings():await modelSettings().privateSettings();await automation.chat(cfg,[{role:'user',content:'请只回复：连接成功'}],options);return {connected:true};});},
   async transcribe(project,kind,options={}){
     if(!['source','voice'].includes(kind))throw new Error('识别素材类型无效。');
     const p=engine.validateProject(project);
@@ -257,12 +263,15 @@ const calls={
     await fs.writeFile(r.filePath,clean,'utf8');
     return r.filePath;
   },
-  async generateAgentScript(project,{prompt,wordCount='',recognizeFirst=true,model='small',device='auto'}={}){
+  async generateAgentScript(project,{prompt,wordCount='',recognizeFirst=true,model='small',device='auto',modelName=''}={}){
     let p=engine.validateProject(project);
     if(!p.source)throw new Error('请先在左侧「灵感」页面上传或导入原片。');
     return toolTask('正在看片创作文案',async task=>{
       const config=await modelSettings().privateSettings();
-      if(!config.baseUrl||!config.model)throw new Error('请先在底部「工具 → 模型配置」填写并保存模型服务地址与名称。');
+      if(!config.baseUrl||!config.model)throw new Error('请先在「模型配置」填写并保存模型服务地址与名称。');
+      const chosen=String(modelName||'').trim();
+      const writerConfig=chosen?await modelSettings().privateChatSettings(chosen):config;
+      const pushPatch=async()=>{if(win&&!win.isDestroyed())win.webContents.send('yingxu:project-patch',await hydrate(engine.validateProject(p)));};
       if(recognizeFirst){
         const fp=await automation.fingerprint(p.source.path);
         const needAsr=!p.analysis?.source||p.analysis.source.fingerprint!==fp||!p.analysis.source.segments?.some(s=>s.words?.length)||p.analysis.source.asrVersion!==automation.ASR_VERSION;
@@ -270,12 +279,14 @@ const calls={
           const analysis=await automation.transcribe(p.source,analysisCache(),{...task,model,device,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
             onProgress:ev=>task.onProgress({...ev,progress:(ev.progress||0)*0.22,label:`原片对白识别：${ev.label}`})});
           p.analysis={...p.analysis,source:analysis};
+          await pushPatch();
         }
       }
       const generated=await scriptWriter.generateScript({
         source:p.source,
         analysis:p.analysis?.source,
         config,
+        writerConfig,
         userPrompt:prompt,
         wordCount,
         cacheDir:analysisCache(),
@@ -289,6 +300,70 @@ const calls={
       p.script={path:outFile,name:`${path.parse(p.source.name).name}-创作文案.txt`,text:generated.text};
       return {text:generated.text,mode:generated.mode,project:await hydrate(p)};
     });
+  },
+  async indexAgentSource(project,{recognizeFirst=true,force=false,model='small',device='auto'}={}){
+    let p=engine.validateProject(project);
+    if(!p.source)throw new Error('请先上传或导入原片。');
+    return toolTask('正在为原片建立对话索引',async task=>{
+      const config=await modelSettings().privateSettings();
+      if(!config.baseUrl||!config.model)throw new Error('请先在「模型配置」填写并保存模型服务地址与名称。');
+      const pushPatch=async()=>{if(win&&!win.isDestroyed())win.webContents.send('yingxu:project-patch',await hydrate(engine.validateProject(p)));};
+      let asrWeight=0;
+      if(recognizeFirst){
+        const fp=await automation.fingerprint(p.source.path);
+        const needAsr=!p.analysis?.source||p.analysis.source.fingerprint!==fp||!p.analysis.source.segments?.some(s=>s.words?.length)||p.analysis.source.asrVersion!==automation.ASR_VERSION;
+        if(needAsr){
+          asrWeight=0.28;
+          const analysis=await automation.transcribe(p.source,analysisCache(),{...task,model,device,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
+            onProgress:ev=>task.onProgress({...ev,progress:(ev.progress||0)*asrWeight,label:`原片对白识别：${ev.label}`})});
+          p.analysis={...p.analysis,source:analysis};
+          await pushPatch();
+        }
+      }
+      const sourceIndex=await scriptWriter.indexSource({
+        source:p.source,
+        analysis:p.analysis?.source,
+        config,
+        cacheDir:analysisCache(),
+        ffmpeg:engine.findTool('ffmpeg'),
+        force,
+        signal:task.signal,
+        onProgress:ev=>task.onProgress({...ev,progress:asrWeight+(ev.progress||0)*(1-asrWeight)}),
+      });
+      p.analysis={...p.analysis,sourceIndex};
+      return {sourceIndex,project:await hydrate(p)};
+    });
+  },
+  async chatAgentScript(project,{messages=[],prompt='',wordCount='',modelTarget='chat',modelName=''}={}){
+    let p=engine.validateProject(project);
+    if(!p.source)throw new Error('请先上传或导入原片。');
+    return toolTask('AI 正在基于原片索引回复',async task=>{
+      const chosen=String(modelName||'').trim();
+      const config=chosen?await modelSettings().privateChatSettings(chosen):(modelTarget==='main'?await modelSettings().privateSettings():await modelSettings().privateChatSettings());
+      if(!config.baseUrl||!config.model)throw new Error('请先在「模型配置」填写并保存模型服务地址与名称。');
+      const res=await scriptWriter.chatWithIndex({
+        source:p.source,
+        analysis:p.analysis?.source,
+        sourceIndex:p.analysis?.sourceIndex,
+        config,
+        userPrompt:prompt,
+        wordCount,
+        messages,
+        signal:task.signal,
+        onProgress:task.onProgress,
+      });
+      const nextMessages=[
+        ...messages.filter(m=>m&&(m.role==='user'||m.role==='assistant')&&typeof m.content==='string'&&m.content.trim()),
+        {id:engine.id(),role:'assistant',content:res.reply,createdAt:Date.now()},
+      ];
+      p.agentMessages=nextMessages;
+      return {reply:res.reply,project:await hydrate(p)};
+    });
+  },
+  async clearAgentChat(project){
+    const p=engine.validateProject(project);
+    p.agentMessages=[];
+    return hydrate(p);
   },
   async synthesizeVoiceover(project,{scriptText,presetId,speed,volume,inferMode}={}){
     let p=engine.validateProject(project);
@@ -408,8 +483,7 @@ const calls={
   async finishClose(){dirty=false;closeApproved=true;win.close();return true;},
   async environment(){let available=true;try{engine.findTool('ffmpeg');engine.findTool('ffprobe');}catch{available=false;}return{ffmpeg:available,version:app.getVersion(),projectDir:app.getPath('documents')};},
   async bootstrap(){
-    try{const recent=JSON.parse(await fs.readFile(path.join(app.getPath('userData'),'last-project.json'),'utf8'));return {project:await hydrate(await engine.loadProject(recent.path)),path:recent.path};}catch{}
-    try{return {project:await calls.demo(),path:null};}catch{return {project:engine.freshProject(),path:null};}
+    return {project:engine.freshProject(),path:null};
   },
   async demo(){
     const p=await engine.importFolder('D:/海棠依旧/第5集');

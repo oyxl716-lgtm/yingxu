@@ -6,7 +6,7 @@ const path=require('node:path');
 
 const {promptStore}=require('../electron/prompt-presets.cjs');
 const {ttsService,extractNarrationChunks,atempoFilters}=require('../electron/tts-service.cjs');
-const {isGoogleOfficial,stripFences,applyTemplatePlaceholders,generateScript}=require('../electron/script-writer.cjs');
+const {isGoogleOfficial,stripFences,extractWordCountSpec,resolveEffectiveWordCount,applyTemplatePlaceholders,generateScript,indexSource,buildChatSystemPrompt,chatWithIndex}=require('../electron/script-writer.cjs');
 const {concurrent}=require('../electron/concurrent.cjs');
 const automation=require('../electron/automation.cjs');
 
@@ -232,26 +232,133 @@ test('scriptWriter formats placeholders, cleans fences, and handles OpenAI frame
     const origPoster=engine.poster;
     engine.poster=async()=>fakePoster;
     try{
-      let chatCalls=0;
+      const modelsCalled=[];
       const res=await generateScript({
         source:{path:path.join(dir,'movie.mp4'),name:'movie.mp4',duration:120,size:1000,hasAudio:true},
         analysis:{segments:[{start:5,end:8,text:'走吧。'}]},
         config:{baseUrl:'https://api.openlux.ai/v1',model:'gemini-3-flash-preview',apiKey:'sk-test'},
+        writerConfig:{baseUrl:'https://api.openlux.ai/v1',model:'gpt-6.2-sol',apiKey:'sk-test'},
         userPrompt:'写一段紧凑解说',
         cacheDir:dir,
         workerImpl:async({output})=>{await fs.writeFile(output,Buffer.from([0xff,0xd8,0xff,0xd9]));},
-        chatImpl:async()=>{
-          chatCalls++;
-          return chatCalls===1?'第1部分剧情记录':'```\n原画：\n\n角色：“走吧。”\n\n他们立刻出发。```';
+        chatImpl:async cfg=>{
+          modelsCalled.push(cfg.model);
+          return modelsCalled.length===1?'第1部分剧情记录':'```\n原画：\n\n角色：“走吧。”\n\n他们立刻出发。```';
         },
       });
       assert.equal(res.mode,'openai-frames');
-      assert.equal(chatCalls,2);
+      assert.deepEqual(modelsCalled,['gemini-3-flash-preview','gpt-6.2-sol']);
       assert.ok(res.text.startsWith('原画：'));
     }finally{
       engine.poster=origPoster;
     }
   }finally{
     await fs.rm(dir,{recursive:true,force:true});
+  }
+});
+
+test('scriptWriter builds reusable source index and runs multi-turn chat grounded in indexed source',async()=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-index-chat-'));
+  try{
+    const fakePoster=path.join(dir,'frame.jpg');
+    await fs.writeFile(fakePoster,Buffer.from([0xff,0xd8,0xff,0xd9]));
+    const engine=require('../electron/engine.cjs');
+    const origPoster=engine.poster;
+    engine.poster=async()=>fakePoster;
+    try{
+      let indexCalls=0;
+      const source={path:path.join(dir,'ep1.mp4'),name:'ep1.mp4',duration:120,size:2048,hasAudio:true};
+      const analysis={segments:[{start:12,end:15,text:'你到底想干嘛？'}]};
+      const config={baseUrl:'https://api.openlux.ai/v1',model:'gemini-3-flash-preview',apiKey:'sk-test'};
+      const index1=await indexSource({
+        source,
+        analysis,
+        config,
+        cacheDir:dir,
+        workerImpl:async({output})=>{await fs.writeFile(output,Buffer.from([0xff,0xd8,0xff,0xd9]));},
+        chatImpl:async()=>{indexCalls++;return '00:00-02:00 两人当面争执对质。';},
+      });
+      assert.equal(index1.chapters.length,1);
+      assert.equal(indexCalls,1);
+
+      const index2=await indexSource({
+        source,
+        analysis,
+        config,
+        cacheDir:dir,
+        chatImpl:async()=>{indexCalls++;return 'should not call';},
+      });
+      assert.equal(index2.fromCache,true);
+      assert.equal(indexCalls,1);
+
+      const sys=buildChatSystemPrompt({source,analysis,sourceIndex:index1,userPrompt:'语气毒舌口语化',wordCount:'1300'});
+      assert.ok(sys.includes('两人当面争执对质'));
+      assert.ok(sys.includes('[00:12] 你到底想干嘛？'));
+      assert.ok(sys.includes('语气毒舌口语化'));
+      assert.ok(sys.includes('原画：'));
+
+      const promptOverridesSetting=resolveEffectiveWordCount({userPrompt:'每集控制在1300字左右',wordCount:'1800-2500',latestUserMessage:'写第1集'});
+      assert.equal(promptOverridesSetting.label,'1300');
+      assert.equal(promptOverridesSetting.origin,'prompt');
+      const chatOverridesBoth=resolveEffectiveWordCount({userPrompt:'每集控制在1300字左右',wordCount:'1800-2500',latestUserMessage:'改写到1500字'});
+      assert.equal(chatOverridesBoth.label,'1500');
+      assert.equal(chatOverridesBoth.origin,'chat');
+      const settingFallback=resolveEffectiveWordCount({userPrompt:'纯大白话，不要写空话',wordCount:'1800-2500',latestUserMessage:'写第1集'});
+      assert.equal(settingFallback.label,'1800-2500');
+      assert.equal(settingFallback.origin,'setting');
+      const noConflictPrompt=applyTemplatePlaceholders('单集约1300字，只写核心冲突。',{wordCount:'1800-2500'});
+      assert.ok(!noConflictPrompt.includes('1800-2500 字'));
+
+      let seenMessages=null;
+      const chatRes=await chatWithIndex({
+        source,
+        analysis,
+        sourceIndex:index1,
+        config,
+        userPrompt:'每集控制在1300字左右，语气毒舌口语化',
+        wordCount:'1800-2500',
+        messages:[{role:'user',content:'按规范写第1集，1500字'}],
+        chatImpl:async(_cfg,msgs)=>{
+          seenMessages=msgs;
+          return '```\n原画：\n\n甲：“你到底想干嘛？”\n\n他一句话直接把对方逼到墙角。\n```';
+        },
+      });
+      assert.equal(seenMessages[0].role,'system');
+      assert.ok(seenMessages[0].content.includes('1425～1650 字'));
+      assert.ok(!seenMessages[0].content.includes('1800-2500'));
+      assert.equal(seenMessages[1].role,'user');
+      assert.ok(chatRes.reply.startsWith('原画：'));
+
+      const p=engine.freshProject();
+      p.source=source;
+      p.analysis={source:null,voice:null,sourceIndex:index1};
+      p.agentMessages=[{id:'m1',role:'user',content:'写第1集'},{id:'m2',role:'assistant',content:chatRes.reply}];
+      const validated=engine.validateProject(p);
+      assert.equal(validated.analysis.sourceIndex.chapters.length,1);
+      assert.equal(validated.agentMessages.length,2);
+    }finally{
+      engine.poster=origPoster;
+    }
+  }finally{
+    await fs.rm(dir,{recursive:true,force:true});
+  }
+});
+
+test('sheet stdio daemon handles Chinese file paths without UTF-8/GBK mojibake',async()=>{
+  const engine=require('../electron/engine.cjs');
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-stdio-cn-'));
+  const dir=path.join(root,'映序测试');
+  await fs.mkdir(dir,{recursive:true});
+  try{
+    const frame=path.join(dir,'帧截图.jpg');
+    const sheet=path.join(dir,'拼图输出.jpg');
+    await engine.run(engine.findTool('ffmpeg'),['-hide_banner','-loglevel','error','-y','-f','lavfi','-i','color=c=red:s=160x90:d=0.1','-frames:v','1',frame]);
+    const res=await automation.worker({action:'sheet',frames:[{path:frame,label:'00:01'}],output:sheet});
+    assert.equal(res.path,sheet);
+    const stat=await fs.stat(sheet);
+    assert.ok(stat.size>100);
+  }finally{
+    automation.closeSheetWorker();
+    await fs.rm(root,{recursive:true,force:true});
   }
 });

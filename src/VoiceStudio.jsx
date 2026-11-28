@@ -1,6 +1,7 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {AudioLines,CheckCircle2,Mic,Play,Pause,Plus,RefreshCw,SlidersHorizontal,Trash2,Volume2,Power,PowerOff,Sparkles} from 'lucide-react';
 import {parseScriptSummary} from './script-format.mjs';
+import InfoTip from './InfoTip.jsx';
 
 export default function VoiceStudio({api,native,project,resetSeq=0,onProjectChange,runTool,job,notify,onGoEditor,onGoAgent}){
   const [ttsState,setTtsState]=useState({serverUrl:'http://127.0.0.1:8081',installDir:'',selectedPresetId:'',speed:1,volume:1,inferMode:'普通推理',presets:[],health:{running:false}});
@@ -102,8 +103,7 @@ export default function VoiceStudio({api,native,project,resetSeq=0,onProjectChan
     <div className="studio-header">
       <div>
         <span className="eyebrow">映序 / 本地声音克隆工作台</span>
-        <h1>配音与声音克隆</h1>
-        <p>直连本机 IndexTTS-1.5 引擎：上传几秒参考人声即可克隆音色，自动跳过“原画：”对白只合成旁白。</p>
+        <h1 className="heading-with-tip">配音与声音克隆<InfoTip place="right" text="直连本机 IndexTTS-1.5 引擎：上传几秒参考人声即可克隆音色，自动跳过“原画：”对白只合成旁白。"/></h1>
       </div>
       <div className="studio-header-actions">
         <span className={`service-pill ${ttsState.health?.running?'online':''}`}>
@@ -127,8 +127,7 @@ export default function VoiceStudio({api,native,project,resetSeq=0,onProjectChan
       <div className="studio-card">
         <div className="studio-card-head">
           <div>
-            <h3>参考音色库（声音克隆）</h3>
-            <small>支持拖入或上传 WAV / MP3 / M4A 参考人声，也会自动发现本机 prompts 目录样本</small>
+            <h3 className="heading-with-tip">参考音色库<InfoTip place="right" text="支持拖入或上传 WAV / MP3 / M4A 参考人声，也会自动发现本机 prompts 目录样本。"/></h3>
           </div>
           <span className="count-chip">{ttsState.presets.length} 个音色</span>
         </div>
@@ -196,8 +195,8 @@ export default function VoiceStudio({api,native,project,resetSeq=0,onProjectChan
         </div>
 
         <label className="studio-textarea-label">
-          <span>待配音文案（支持修改，含“原画：”时自动跳过原片台词）</span>
-          <textarea value={scriptDraft} onChange={e=>setScriptDraft(e.target.value)} placeholder="在这里粘贴或从「灵感」生成文案后，可直接点下方按钮克隆生成配音…" disabled={disabled}/>
+          <span className="heading-with-tip">待配音文案<InfoTip place="top" text="可直接修改；含“原画：”时自动跳过原片人物台词。"/></span>
+          <textarea value={scriptDraft} onChange={e=>setScriptDraft(e.target.value)} placeholder="粘贴或填写文案…" disabled={disabled}/>
         </label>
 
         {project?.voice&&<div className="generated-voice-bar">

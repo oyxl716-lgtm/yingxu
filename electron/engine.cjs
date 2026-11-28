@@ -120,7 +120,25 @@ function validateProject(input) {
   }
   if(input.analysis){
     const {cleanTranscript}=require('./automation.cjs');
-    p.analysis={source:cleanTranscript(input.analysis.source,p.source),voice:cleanTranscript(input.analysis.voice,p.voice)};
+    const sourceIndex=input.analysis.sourceIndex&&typeof input.analysis.sourceIndex==='object'&&Array.isArray(input.analysis.sourceIndex.chapters)&&p.source
+      ?{
+        fingerprint:String(input.analysis.sourceIndex.fingerprint||'').slice(0,128),
+        mode:String(input.analysis.sourceIndex.mode||'chapters').slice(0,40),
+        model:String(input.analysis.sourceIndex.model||'').slice(0,120),
+        createdAt:Number(input.analysis.sourceIndex.createdAt)||Date.now(),
+        chapters:input.analysis.sourceIndex.chapters.slice(0,120).filter(c=>c&&typeof c.summary==='string').map(c=>({
+          start:Math.max(0,Number(c.start)||0),
+          end:Math.max(0,Math.min(p.source.duration,Number(c.end)||0)),
+          label:String(c.label||'').slice(0,80),
+          summary:String(c.summary||'').slice(0,4000),
+        })),
+      }:null;
+    p.analysis={source:cleanTranscript(input.analysis.source,p.source),voice:cleanTranscript(input.analysis.voice,p.voice),...(sourceIndex?{sourceIndex}:{})};
+  }
+  if(Array.isArray(input.agentMessages)){
+    p.agentMessages=input.agentMessages.slice(-80)
+      .filter(m=>m&&(m.role==='user'||m.role==='assistant')&&typeof m.content==='string'&&m.content.trim())
+      .map(m=>({id:typeof m.id==='string'?m.id.slice(0,64):id(),role:m.role,content:m.content.slice(0,40000),createdAt:Number(m.createdAt)||Date.now()}));
   }
   if(Array.isArray(input.matches)&&input.matches.length<=500&&p.analysis?.source&&p.analysis?.voice){
     p.matches=input.matches.filter(r=>Number.isFinite(r.voiceStart)&&Number.isFinite(r.voiceEnd)&&r.voiceStart>=0&&r.voiceEnd>r.voiceStart&&r.voiceEnd<=p.voice.duration+.1)

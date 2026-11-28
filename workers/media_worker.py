@@ -1,6 +1,7 @@
 """Local speech recognition and editable Jianying export. JSON lines protocol."""
 import sys, os, json, time, uuid, shutil, subprocess, importlib.util, re
 from pathlib import Path
+if hasattr(sys.stdin,'reconfigure'):sys.stdin.reconfigure(encoding='utf-8',errors='replace')
 if hasattr(sys.stdout,'reconfigure'):sys.stdout.reconfigure(encoding='utf-8',errors='replace')
 if hasattr(sys.stderr,'reconfigure'):sys.stderr.reconfigure(encoding='utf-8',errors='replace')
 
@@ -66,7 +67,16 @@ def download_model(req):
 def transcribe(req):
     os.environ['HF_HUB_OFFLINE']='1'
     handles=[]
-    for p in [Path(sys.prefix)/'Lib/site-packages/nvidia',Path('C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA')]:
+    cuda_roots=[
+        Path(sys.prefix)/'Lib/site-packages/nvidia',
+        Path(sys.prefix)/'nvidia',
+        Path(sys.executable).parent/'_internal/nvidia',
+        Path('C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA'),
+    ]
+    local_py=Path(os.environ.get('LOCALAPPDATA') or (Path.home()/'AppData/Local'))/'Programs/Python'
+    if local_py.exists():
+        cuda_roots.extend(local_py.glob('*/Lib/site-packages/nvidia'))
+    for p in cuda_roots:
         if p.exists():
             for folder in p.glob('*/bin'):
                 if os.name=='nt': handles.append(os.add_dll_directory(str(folder)))
@@ -76,21 +86,29 @@ def transcribe(req):
     if name not in paths: raise ValueError(f'本机没有 {name} 识别模型，请在“工具与设置 → 语音识别”中先点击下载模型。')
     file=Path(req['path']);duration=float(req['duration'])
     emit('progress',progress=0,label='正在加载本地识别模型')
-    device=req.get('device','auto');used='cpu';model=None
-    if device in ('auto','cuda'):
-        try:
-            model=WhisperModel(paths[name],device='cuda',compute_type='int8_float16');used='cuda'
+    device=req.get('device','auto')
+    def run_with(target):
+        compute='int8_float16' if target=='cuda' else 'int8'
+        kwargs=dict(device=target,compute_type=compute)
+        if target=='cpu':kwargs['cpu_threads']=6
+        model=WhisperModel(paths[name],**kwargs)
+        segments,_=model.transcribe(str(file),language='zh',beam_size=5,word_timestamps=True,
+            vad_filter=False,condition_on_previous_text=False)
+        rows=[]
+        for segment in segments:
+            rows.append(dict(start=round(segment.start,3),end=round(min(duration,segment.end),3),text=segment.text.strip(),
+                words=[dict(start=round(w.start,3),end=round(w.end,3),text=w.word) for w in segment.words or []]))
+            emit('progress',progress=min(.99,segment.end/max(.01,duration)),label=f'已识别 {int(segment.end)//60:02}:{int(segment.end)%60:02}')
+        return dict(segments=rows,model=name,device=target)
+
+    if device=='cuda':
+        try:return run_with('cuda')
+        except Exception as exc:raise ValueError(f'显卡识别不可用，请选择自动或 CPU：{exc}') from exc
+    if device=='auto':
+        try:return run_with('cuda')
         except Exception:
-            if device=='cuda':raise ValueError('显卡识别不可用，请选择自动或 CPU。')
-    if model is None:model=WhisperModel(paths[name],device='cpu',compute_type='int8',cpu_threads=6)
-    segments,_=model.transcribe(str(file),language='zh',beam_size=5,word_timestamps=True,
-        vad_filter=False,condition_on_previous_text=False)
-    rows=[]
-    for segment in segments:
-        rows.append(dict(start=round(segment.start,3),end=round(min(duration,segment.end),3),text=segment.text.strip(),
-            words=[dict(start=round(w.start,3),end=round(w.end,3),text=w.word) for w in segment.words or []]))
-        emit('progress',progress=min(.99,segment.end/max(.01,duration)),label=f'已识别 {int(segment.end)//60:02}:{int(segment.end)%60:02}')
-    return dict(segments=rows,model=name,device=used)
+            emit('progress',progress=0,label='显卡推理不可用，正在切换为 CPU 识别')
+    return run_with('cpu')
 
 def scenes(req):
     """Detect visual cuts independently of the ASR index; keep all source coverage."""
@@ -230,17 +248,21 @@ def draft(req):
 
 if __name__=='__main__':
     if len(sys.argv)>=2 and sys.argv[1]=='--stdio':
-        for line in sys.stdin:
-            line=line.strip()
+        while True:
+            raw=sys.stdin.buffer.readline()
+            if not raw:break
+            line=raw.decode('utf-8').strip()
             if not line:continue
             req_id=None
             try:
                 request=json.loads(line)
                 req_id=request.get('id')
                 res={'status':status,'asr':transcribe,'download_model':download_model,'draft':draft,'scenes':scenes,'sheet':sheet}[request['action']](request)
-                print(json.dumps({'id':req_id,'result':res},ensure_ascii=False),flush=True)
+                sys.stdout.buffer.write((json.dumps({'id':req_id,'result':res},ensure_ascii=False)+'\n').encode('utf-8'))
+                sys.stdout.buffer.flush()
             except Exception as exc:
-                print(json.dumps({'id':req_id,'error':str(exc)},ensure_ascii=False),flush=True)
+                sys.stdout.buffer.write((json.dumps({'id':req_id,'error':str(exc)},ensure_ascii=False)+'\n').encode('utf-8'))
+                sys.stdout.buffer.flush()
     else:
         try:
             request=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8-sig'))

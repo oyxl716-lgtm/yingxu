@@ -4,6 +4,9 @@ const path=require('node:path');
 const crypto=require('node:crypto');
 const engine=require('./engine.cjs');
 const automation=require('./automation.cjs');
+const {concurrent}=require('./concurrent.cjs');
+
+const INDEX_VERSION=2;
 
 const FORMAT_CONTRACT=`
 【最终输出格式硬性规范 — 必须严格遵守】
@@ -28,9 +31,39 @@ function stripFences(text){
   return (match?match[1]:raw).trim();
 }
 
+function extractWordCountSpec(text=''){
+  const src=String(text||'');
+  for(const m of src.matchAll(/(\d{3,5})\s*[~～\-—到至]\s*(\d{3,5})\s*字/g)){
+    const min=Number(m[1]),max=Number(m[2]);
+    if(min>=300&&max>=min&&max<=20000)return {label:`${min}-${max}`,min,max};
+  }
+  const hits=[];
+  for(const m of src.matchAll(/(?:目标|旁白|总字数|字数|每集|单集|一篇|控制在|约|写到|写足|保持在|大约|大概|不少于|至少)?\s*(\d{3,5})\s*字/g)){
+    const n=Number(m[1]);
+    if(n>=300&&n<=20000)hits.push({n,explicit:m[0].trim().length>String(m[1]).length+1});
+  }
+  if(!hits.length)return null;
+  const preferred=hits.find(h=>h.explicit&&h.n>=400)||hits.filter(h=>h.n>=400).sort((a,b)=>b.n-a.n)[0]||hits[0];
+  return {label:String(preferred.n),min:Math.round(preferred.n*0.95),max:Math.round(preferred.n*1.1)};
+}
+
+function resolveEffectiveWordCount({userPrompt='',wordCount='',latestUserMessage=''}){
+  const chatSpec=extractWordCountSpec(latestUserMessage);
+  if(chatSpec)return {...chatSpec,origin:'chat'};
+  const promptSpec=extractWordCountSpec(String(userPrompt||'').split('${narration_word_count}').join(''));
+  if(promptSpec)return {...promptSpec,origin:'prompt'};
+  const cleanCount=String(wordCount||'').trim();
+  if(cleanCount){
+    const settingSpec=extractWordCountSpec(`${cleanCount}字`);
+    if(settingSpec)return {...settingSpec,origin:'setting'};
+  }
+  return null;
+}
+
 function applyTemplatePlaceholders(userPrompt,{subtitles='',plot='',dramaName='',wordCount=''}){
   let text=String(userPrompt||'').trim();
   const cleanCount=String(wordCount||'').trim();
+  const hasPromptCount=Boolean(extractWordCountSpec(text.split('${narration_word_count}').join('')));
   const countText=cleanCount?`${cleanCount} 字`:'根据原片内容合理控制篇幅';
   const replacements={
     '${creative_requirements}':'',
@@ -52,13 +85,13 @@ function applyTemplatePlaceholders(userPrompt,{subtitles='',plot='',dramaName=''
   const extra=[];
   if(!hasPlot&&plot)extra.push(`【视频剧情与画面脉络整理】\n${plot}`);
   if(!hasSub&&subtitles)extra.push(`【原片对白时间索引（可供挑选“原画：”真实台词参考）】\n${subtitles}`);
-  if(!hasCount&&cleanCount){
+  if(!hasCount&&!hasPromptCount&&cleanCount){
     extra.push(`【篇幅字数要求】\n纯解说旁白正文（不含“原画：”角色台词）目标总字数约 ${cleanCount} 字（允许上下浮动 10%）。请写足故事前因后果与人物博弈，不要草草几句带过结尾。`);
   }
   return [text,...extra,FORMAT_CONTRACT].filter(Boolean).join('\n\n');
 }
 
-function formatDialogueIndex(analysis){
+function formatDialogueIndex(analysis,maxChars=24000){
   const segs=analysis?.segments||[];
   if(!segs.length)return '';
   const lines=[];
@@ -68,7 +101,12 @@ function formatDialogueIndex(analysis){
     const ss=String(Math.floor(s.start%60)).padStart(2,'0');
     lines.push(`[${mm}:${ss}] ${s.text}`);
   }
-  return lines.join('\n').slice(0,24000);
+  return lines.join('\n').slice(0,maxChars);
+}
+
+function formatClock(seconds){
+  const s=Math.max(0,Math.floor(Number(seconds)||0));
+  return `${String(Math.floor(s/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`;
 }
 
 async function prepareLightweightVideo(source,cacheDir,ffmpeg,{signal,onProgress}={}){
@@ -181,7 +219,7 @@ async function generateWithGoogleVideo({source,analysis,config,userPrompt,wordCo
   }
 }
 
-async function generateWithOpenAiFrames({source,analysis,config,userPrompt,wordCount='',cacheDir,signal,onProgress,chatImpl=automation.chat,workerImpl=automation.worker}){
+async function generateWithOpenAiFrames({source,analysis,config,writerConfig,userPrompt,wordCount='',cacheDir,signal,onProgress,chatImpl=automation.chat,workerImpl=automation.worker}){
   const totalSamples=Math.min(72,Math.max(12,Math.ceil(source.duration/35)));
   const batchSize=12;
   const batches=Math.ceil(totalSamples/batchSize);
@@ -218,11 +256,12 @@ async function generateWithOpenAiFrames({source,analysis,config,userPrompt,wordC
     summaries.push(`【第 ${b+1} 部分 ${Math.floor(firstTime/60)}:${String(Math.floor(firstTime%60)).padStart(2,'0')} - ${Math.floor(lastTime/60)}:${String(Math.floor(lastTime%60)).padStart(2,'0')}】\n${summary}`);
   }
 
-  onProgress?.({progress:0.75,label:`正在由 ${config.model} 统稿撰写解说文案`});
+  const finalConfig=writerConfig||config;
+  onProgress?.({progress:0.75,label:`正在由 ${finalConfig.model} 统稿撰写解说文案`});
   const plot=summaries.join('\n\n');
   const subtitles=formatDialogueIndex(analysis);
   const prompt=applyTemplatePlaceholders(userPrompt,{plot,subtitles,dramaName:path.parse(source.name).name,wordCount});
-  const finalText=await chatImpl(config,[{role:'user',content:prompt}],{signal,maxTokens:8192});
+  const finalText=await chatImpl(finalConfig,[{role:'user',content:prompt}],{signal,maxTokens:8192});
   onProgress?.({progress:1,label:'文案创作完成'});
   return {text:stripFences(finalText),mode:'openai-frames'};
 }
@@ -238,11 +277,223 @@ async function generateScript(options){
   return generateWithOpenAiFrames(options);
 }
 
+async function resolveFingerprint(source){
+  try{return await automation.fingerprint(source.path);}
+  catch{return `${source.path}:${source.size||0}:${source.mtimeMs||0}`;}
+}
+
+async function indexSource({source,analysis,config,cacheDir,ffmpeg,force=false,signal,onProgress,chatImpl=automation.chat,workerImpl=automation.worker,fetchImpl=fetch}){
+  if(!source?.path)throw new Error('请先上传或导入原片。');
+  if(!config?.baseUrl||!config?.model)throw new Error('请先在「模型配置」填写服务地址和模型名称。');
+  await fs.mkdir(cacheDir,{recursive:true});
+  const fp=await resolveFingerprint(source);
+  const cacheKey=crypto.createHash('sha1').update(JSON.stringify([INDEX_VERSION,fp,config.baseUrl,config.model])).digest('hex');
+  const indexFile=path.join(cacheDir,`writer-source-index-${cacheKey}.json`);
+  if(!force){
+    try{
+      const cached=JSON.parse(await fs.readFile(indexFile,'utf8'));
+      if(cached?.version===INDEX_VERSION&&Array.isArray(cached.chapters)&&cached.chapters.length){
+        onProgress?.({progress:1,label:'已加载本地缓存的原片剧情索引'});
+        return {...cached,fromCache:true};
+      }
+    }catch{}
+  }
+
+  let result;
+  if(isGoogleOfficial(config.baseUrl)&&config.apiKey){
+    const liteFile=await prepareLightweightVideo(source,cacheDir,ffmpeg,{signal,onProgress});
+    let uploaded=null;
+    try{
+      uploaded=await uploadGoogleVideo(liteFile,config.apiKey,{fetchImpl,signal,onProgress});
+      onProgress?.({progress:0.7,label:`正在由 ${config.model} 梳理全片分场剧情索引`});
+      const subtitles=formatDialogueIndex(analysis,32000);
+      const prompt=`请完整观看这部原片（片名：${path.parse(source.name).name}，总时长：${formatClock(source.duration)}），按时间顺序列出全片详细分场剧情索引。每场请写清：时间区间（如 [02:10 - 05:40]）、地点、出场人物、关键动作、核心道具、人物关系或情绪转折，尽量忠实客观，不漏掉重要细节与无台词动作。\n${subtitles?`参考对白时间轴：\n${subtitles}`:''}`;
+      const res=await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.model)}:generateContent`,{
+        method:'POST',
+        headers:{'Content-Type':'application/json','X-goog-api-key':config.apiKey},
+        body:JSON.stringify({
+          contents:[{parts:[{file_data:{mime_type:'video/mp4',file_uri:uploaded.uri}},{text:prompt}]}],
+          generationConfig:{temperature:0.2,maxOutputTokens:8192},
+        }),
+        signal:AbortSignal.any([signal||new AbortController().signal,AbortSignal.timeout(240000)]),
+      });
+      if(!res.ok)throw new Error(`建立视频索引失败（HTTP ${res.status}）：${(await res.text()).slice(0,220)}`);
+      const data=await res.json();
+      const parts=data?.candidates?.[0]?.content?.parts||[];
+      const text=parts.filter(p=>typeof p.text==='string').map(p=>p.text).join('\n').trim();
+      if(!text)throw new Error('模型未返回有效的全片剧情索引。');
+      result={
+        version:INDEX_VERSION,
+        fingerprint:fp,
+        mode:'google-video',
+        model:config.model,
+        createdAt:Date.now(),
+        chapters:[{start:0,end:source.duration,label:`00:00 - ${formatClock(source.duration)}`,summary:stripFences(text)}],
+      };
+    }finally{
+      if(uploaded?.name){
+        fetchImpl(`https://generativelanguage.googleapis.com/v1beta/${uploaded.name}`,{
+          method:'DELETE',headers:{'X-goog-api-key':config.apiKey},
+        }).catch(()=>{});
+      }
+    }
+  }else{
+    const totalSamples=Math.min(84,Math.max(12,Math.ceil(source.duration/32)));
+    const batchSize=12;
+    const batches=Math.ceil(totalSamples/batchSize);
+    const segs=analysis?.segments||[];
+    const jobs=Array.from({length:batches},(_,b)=>b);
+    let done=0;
+    const chapters=await concurrent(jobs,async(b,_idx,taskSignal)=>{
+      taskSignal?.throwIfAborted();
+      const chapterFile=path.join(cacheDir,`writer-chapter-${cacheKey}-${b}.json`);
+      if(!force){
+        try{
+          const saved=JSON.parse(await fs.readFile(chapterFile,'utf8'));
+          if(saved&&typeof saved.summary==='string'&&saved.summary.trim()){
+            done++;
+            onProgress?.({progress:0.08+0.88*(done/batches),label:`正在建立原片剧情索引（第 ${done} / ${batches} 章）`});
+            return saved;
+          }
+        }catch{}
+      }
+      const startIdx=b*batchSize;
+      const endIdx=Math.min(totalSamples,startIdx+batchSize);
+      const frames=[];
+      let firstTime=source.duration,lastTime=0;
+      for(let i=startIdx;i<endIdx;i++){
+        const t=Math.min(Math.max(0.5,source.duration-0.5),(i+0.5)*source.duration/totalSamples);
+        firstTime=Math.min(firstTime,t);lastTime=Math.max(lastTime,t);
+        const img=await engine.poster(source,t,cacheDir,taskSignal,480);
+        frames.push({path:img,label:formatClock(t)});
+      }
+      const sheetPath=path.join(cacheDir,`writer-sheet-${crypto.createHash('sha1').update(JSON.stringify(frames)).digest('hex')}.jpg`);
+      try{await fs.access(sheetPath);}catch{await workerImpl({action:'sheet',frames,output:sheetPath},{signal:taskSignal});}
+      const imageUrl={type:'image_url',image_url:{url:'data:image/jpeg;base64,'+(await fs.readFile(sheetPath)).toString('base64')}};
+      const chapterDialogue=segs.filter(s=>s.end>=firstTime-10&&s.start<=lastTime+10)
+        .map(s=>`[${formatClock(s.start)}] ${s.text}`).join('\n').slice(0,4500);
+      const summary=await chatImpl(config,[{
+        role:'user',
+        content:[
+          {type:'text',text:`这是原片第 ${b+1}/${batches} 部分（${formatClock(firstTime)} - ${formatClock(lastTime)}）的按时间顺序抽帧拼图。请客观、详尽记录画面中的人物、场景地点、主要动作、关键道具、情绪冲突与事件推进（不超过 500 字），仅记录真实可见事实与对白对应关系，不要编造。\n参考对白：\n${chapterDialogue||'(无对白信息)'}`},
+          imageUrl,
+        ],
+      }],{signal:taskSignal,maxTokens:1600,temperature:0.2});
+      const entry={
+        start:Number(firstTime.toFixed(1)),
+        end:Number(lastTime.toFixed(1)),
+        label:`${formatClock(firstTime)} - ${formatClock(lastTime)}`,
+        summary:stripFences(summary),
+      };
+      const tmpChapter=chapterFile+'.tmp';
+      await fs.writeFile(tmpChapter,JSON.stringify(entry),'utf8');
+      await fs.rename(tmpChapter,chapterFile);
+      done++;
+      onProgress?.({progress:0.08+0.88*(done/batches),label:`正在建立原片剧情索引（第 ${done} / ${batches} 章）`});
+      return entry;
+    },{signal,state:{limit:3},maxWorkers:3});
+
+    result={
+      version:INDEX_VERSION,
+      fingerprint:fp,
+      mode:'openai-frames',
+      model:config.model,
+      createdAt:Date.now(),
+      chapters,
+    };
+  }
+
+  const tmpIndex=indexFile+'.tmp';
+  await fs.writeFile(tmpIndex,JSON.stringify(result),'utf8');
+  await fs.rename(tmpIndex,indexFile);
+  onProgress?.({progress:1,label:'原片索引完成，可开始对话创作'});
+  return result;
+}
+
+function buildChatSystemPrompt({source,analysis,sourceIndex,userPrompt='',wordCount='',latestUserMessage=''}){
+  const dramaName=source?.name?path.parse(source.name).name:'影视作品';
+  const durationLabel=source?.duration?formatClock(source.duration):'未知';
+  const chapterText=(sourceIndex?.chapters||[])
+    .map((c,i)=>`【第 ${i+1} 部分 ${c.label||`${formatClock(c.start)} - ${formatClock(c.end)}`}】\n${c.summary}`)
+    .join('\n\n');
+  const dialogueText=formatDialogueIndex(analysis,36000);
+  const cleanPrompt=String(userPrompt||'').trim();
+  const cleanCount=String(wordCount||'').trim();
+  const effectiveCount=resolveEffectiveWordCount({userPrompt:cleanPrompt,wordCount:cleanCount,latestUserMessage});
+
+  const sections=[
+    `你是影视解说编剧与策划助手。用户已经对原片《${dramaName}》（总时长 ${durationLabel}）建立了完整索引，现在将在对话框里与你多轮协作完成大纲梳理、分集拆解、文案创作与局部修改。`,
+    `【工作方式与输出约定】
+1. 只能基于下方真实索引中的人物、动作、对白和时间线创作，绝不编造原片里没有的剧情。
+2. 当用户在讨论剧情、拆故事线、列大纲、问细节或征求修改意见时，正常清晰回答即可（可以引用大致时间点便于核对）。
+3. 只要用户明确让你写出、改写或定稿「解说文案正文/成稿」，请直接输出成稿并严格遵守以下固定排版格式：\n${FORMAT_CONTRACT}`,
+  ];
+
+  if(cleanPrompt){
+    const replaced=cleanPrompt
+      .split('${drama_name}').join(dramaName)
+      .split('${narration_word_count}').join(effectiveCount?`${effectiveCount.label} 字`:(cleanCount?`${cleanCount} 字`:'按用户要求控制'))
+      .split('${subtitle_content}').join('(见下方原片真实对白时间索引)')
+      .split('${plot_analysis}').join('(见下方分时段原片剧情索引)');
+    sections.push(`【用户账号专属写作规范（默认长期生效，对话中如用户有新要求以用户最新指令为准）】\n${replaced}`);
+  }
+  if(effectiveCount){
+    const originDesc=effectiveCount.origin==='chat'
+      ?'本轮用户在对话中明确指定'
+      :(effectiveCount.origin==='prompt'?'用户写作规范正文中已明确规定':'界面默认兜底设置');
+    sections.push(`【篇幅与字数达标硬性规则（当前生效依据：${originDesc}）】
+1. 正式出稿时，**纯解说旁白正文（不含“原画：”和角色台词）必须写够 ${effectiveCount.min}～${effectiveCount.max} 字**（目标约 ${effectiveCount.label} 字），绝对不要写到一半草草收尾。
+2. 写足字数不能注水或凑空话，而是把每个核心场景按“前因铺垫 → 人物具体动作神态 → 原片对白 → 旁白拆解动机算计 → 代价与局势升级”写透写细；若当前几场戏篇幅不够，就自然顺延纳入下一场推进戏份。`);
+  }else{
+    sections.push(`【篇幅展开要求】
+正式出稿时，请根据剧情需要完整展开前因、动作反应、对白承接和旁白判断，写透人物选择与冲突升级，切忌用几句概览提前收尾。`);
+  }
+  sections.push(`【已索引原片资料 — 分时段画面与剧情脉络】\n${chapterText||'(暂无画面分段索引)'}`);
+  sections.push(`【已索引原片资料 — 原片真实对白时间索引（挑选“原画：”台词请尽量一字不差使用原话）】\n${dialogueText||'(暂无对白索引)'}`);
+  return sections.join('\n\n');
+}
+
+async function chatWithIndex({source,analysis,sourceIndex,config,userPrompt='',wordCount='',messages=[],signal,onProgress,chatImpl=automation.chat}){
+  if(!source?.path)throw new Error('请先上传或导入原片。');
+  if(!sourceIndex?.chapters?.length&&!analysis?.segments?.length){
+    throw new Error('请先点击「建立原片索引」，建好后即可在对话框中连续创作文案。');
+  }
+  if(!config?.baseUrl||!config?.model)throw new Error('请先在「模型配置」填写服务地址和模型名称。');
+  const history=(Array.isArray(messages)?messages:[])
+    .filter(m=>m&&(m.role==='user'||m.role==='assistant')&&typeof m.content==='string'&&m.content.trim())
+    .slice(-24)
+    .map(m=>({role:m.role,content:m.content}));
+  if(!history.length||history.at(-1).role!=='user'){
+    throw new Error('请输入你的创作要求。');
+  }
+  const systemPrompt=buildChatSystemPrompt({
+    source,
+    analysis,
+    sourceIndex,
+    userPrompt,
+    wordCount,
+    latestUserMessage:history.at(-1).content,
+  });
+  const reply=await chatImpl(config,[{role:'system',content:systemPrompt},...history],{
+    signal,
+    stream:true,
+    maxTokens:8192,
+    temperature:0.45,
+    onRetry:({attempt})=>onProgress?.({progress:0,label:`${config.model} 响应较慢或波动，正在第 ${attempt+1} 次重试…`}),
+  });
+  return {reply:stripFences(reply),systemChars:systemPrompt.length};
+}
+
 module.exports={
   FORMAT_CONTRACT,
   isGoogleOfficial,
   stripFences,
+  extractWordCountSpec,
+  resolveEffectiveWordCount,
   applyTemplatePlaceholders,
   formatDialogueIndex,
   generateScript,
+  indexSource,
+  buildChatSystemPrompt,
+  chatWithIndex,
 };

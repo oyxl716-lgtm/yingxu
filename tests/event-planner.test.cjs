@@ -206,3 +206,33 @@ test('targeted planning uses two lanes, no full visual indexing, and resumes com
   assert.equal(recovered.recovered,1);assert.ok(rows.every(row=>row.review.index===0));
   assert.equal(calls,9,'only the uncertain clause receives targeted review and a second scene search');
 });
+
+test('single-group location JSON failure falls back to dialogue/scene candidates instead of aborting planRows',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-location-fallback-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const source=path.join(root,'source.mp4'),voice=path.join(root,'voice.wav');await fs.writeFile(source,'s');await fs.writeFile(voice,'v');
+  await fs.writeFile(path.join(root,`scene-cuts-2-${await a.fingerprint(source)}.json`),JSON.stringify([{id:0,start:0,end:15},{id:1,start:15,end:30}]));
+  const project={source:{path:source,duration:30},voice:{path:voice,duration:4},script:{text:'A\nB'},analysis:{source:{model:'small',segments:[{start:5,end:8,text:'走进门'}]},voice:{model:'small'}}};
+  const rows=[
+    {text:'走进门',scriptText:'A',voiceStart:0,voiceEnd:2,candidates:[{start:5,end:7,score:0.9,method:'dialogue'}]},
+    {text:'坐下来',scriptText:'B',voiceStart:2,voiceEnd:4,candidates:[{start:18,end:20,score:0.8,method:'dialogue'}]},
+  ];
+  t.mock.method(s,'contact',async()=>({type:'image_url',image_url:{url:'data:image/jpeg;base64,test'}}));
+  t.mock.method(a,'chat',async(_config,messages)=>{
+    const content=messages[0].content,text=typeof content==='string'?content:content[0].text;
+    if(text.startsWith('你是影视解说剪辑师。先按')){
+      const batch=JSON.parse(text.split('待定位剧情段落：')[1]);
+      if(batch.some(g=>g.id===1))return '{"groups":[{"id":1';
+      return JSON.stringify({groups:batch.map(g=>({id:g.id,ranges:[{start:0,end:15}]}))});
+    }
+    if(text.startsWith('你在剪一条影视解说。')){
+      const batchRows=JSON.parse(text.split('解说：')[1].split('\n镜头：')[0]);
+      return JSON.stringify({results:batchRows.map(r=>({id:r.id,start:text.includes('段落：A')?5:18,confidence:'high',reason:'画面匹配'}))});
+    }
+    return '{"results":[]}';
+  });
+  const result=await planRows(project,rows,{baseUrl:'https://example.invalid',model:'test'},root);
+  assert.equal(result.groups,2);
+  assert.equal(rows[0].candidates[0].start,5);
+  assert.equal(rows[1].candidates[0].start,18);
+});
