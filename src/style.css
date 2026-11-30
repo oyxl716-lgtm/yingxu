@@ -4386,6 +4386,22 @@ kbd {
   overflow: visible;
 }
 
+.studio-workspace.is-embedded {
+  padding: 0;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  gap: 12px;
+}
+
+.voice-modal-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .agent-source-box.has-index-ready {
   border-color: rgba(74, 210, 149, 0.32);
 }

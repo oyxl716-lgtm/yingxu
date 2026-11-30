@@ -99,7 +99,7 @@ export default function ToolsPanel({api,project,onChange,onPreview,onComplete,re
     <div className="update-bar">
       <div className="update-meta">
         <strong>软件更新 · v{updateState?.currentVersion||'0.6.2'}</strong>
-        <span>{updateState?.message||'来源：GitHub (oyxl716-lgtm/yingxu)'}</span>
+        {updateState?.message&&<span>{updateState.message}</span>}
       </div>
       <div className="update-actions">
         {updateState?.status==='downloaded'?<button className="button primary" onClick={()=>api('installUpdate')}>重启并安装 v{updateState.latestVersion}</button>

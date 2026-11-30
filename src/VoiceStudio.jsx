@@ -3,7 +3,7 @@ import {AudioLines,CheckCircle2,Mic,Play,Pause,Plus,RefreshCw,SlidersHorizontal,
 import {parseScriptSummary} from './script-format.mjs';
 import InfoTip from './InfoTip.jsx';
 
-export default function VoiceStudio({api,native,project,resetSeq=0,onProjectChange,runTool,job,notify,onGoEditor,onGoAgent}){
+export default function VoiceStudio({api,native,project,embedded=false,resetSeq=0,onProjectChange,runTool,job,notify,onClose,onGoEditor,onGoAgent}){
   const [ttsState,setTtsState]=useState({serverUrl:'http://127.0.0.1:8081',installDir:'',selectedPresetId:'',speed:1,volume:1,inferMode:'普通推理',presets:[],health:{running:false}});
   const [newName,setNewName]=useState('');
   const [scriptDraft,setScriptDraft]=useState(project?.script?.text||'');
@@ -98,9 +98,20 @@ export default function VoiceStudio({api,native,project,resetSeq=0,onProjectChan
     await addPreset(window.yingxu.filePath(file));
   };
 
-  return <section className="studio-workspace" onDragOver={e=>e.preventDefault()} onDrop={dropAudio}>
+  return <section className={`studio-workspace ${embedded?'is-embedded':''}`} onDragOver={e=>e.preventDefault()} onDrop={dropAudio}>
     <audio ref={audioRef} onEnded={()=>setPlayingId('')} onPause={()=>setPlayingId('')}/>
-    <div className="studio-header">
+    {embedded?<div className="voice-modal-toolbar">
+      <div className="studio-header-actions">
+        <span className={`service-pill ${ttsState.health?.running?'online':''}`}>
+          <i/>{ttsState.health?.running?`IndexTTS 已就绪 (${ttsState.health.model||'1.5'})`:'语音服务未运行'}
+        </span>
+        <button className="button secondary" onClick={loadState} disabled={disabled} title="重新检查服务状态"><RefreshCw size={14}/>刷新</button>
+        {ttsState.health?.running
+          ?<button className="button secondary" onClick={stopService} disabled={disabled} title="停止语音服务以释放显卡显存"><PowerOff size={14}/>停止释放显存</button>
+          :<button className="button primary" onClick={startService} disabled={!native||disabled}><Power size={14}/>启动本机语音服务</button>}
+        <button className="button secondary" onClick={()=>setShowAdvanced(v=>!v)}><SlidersHorizontal size={14}/>服务路径</button>
+      </div>
+    </div>:<div className="studio-header">
       <div>
         <span className="eyebrow">映序 / 本地声音克隆工作台</span>
         <h1 className="heading-with-tip">配音与声音克隆<InfoTip place="right" text="直连本机 IndexTTS-1.5 引擎：上传几秒参考人声即可克隆音色，自动跳过“原画：”对白只合成旁白。"/></h1>
@@ -115,7 +126,7 @@ export default function VoiceStudio({api,native,project,resetSeq=0,onProjectChan
           :<button className="button primary" onClick={startService} disabled={!native||disabled}><Power size={14}/>启动本机语音服务</button>}
         <button className="button secondary" onClick={()=>setShowAdvanced(v=>!v)}><SlidersHorizontal size={14}/>服务路径</button>
       </div>
-    </div>
+    </div>}
 
     {showAdvanced&&<div className="studio-config-bar">
       <label>语音服务地址<input value={ttsState.serverUrl} onChange={e=>setTtsState(s=>({...s,serverUrl:e.target.value}))} onBlur={e=>updateSettings({serverUrl:e.target.value})}/></label>
@@ -212,8 +223,12 @@ export default function VoiceStudio({api,native,project,resetSeq=0,onProjectChan
           <button className="button primary" onClick={synthesize} disabled={!native||disabled||!scriptDraft.trim()||!selectedPreset}>
             <AudioLines size={15}/>生成克隆配音并写入项目
           </button>
-          <button className="button secondary" onClick={onGoAgent}><Sparkles size={14}/>返回灵感 Agent</button>
-          <button className="button secondary" onClick={onGoEditor}>回到剪辑主页</button>
+          {embedded
+            ?<button className="button secondary" onClick={onClose||onGoAgent}><CheckCircle2 size={14}/>选好返回灵感</button>
+            :<>
+              <button className="button secondary" onClick={onGoAgent}><Sparkles size={14}/>返回灵感 Agent</button>
+              <button className="button secondary" onClick={onGoEditor}>回到剪辑主页</button>
+            </>}
         </div>
       </div>
     </div>

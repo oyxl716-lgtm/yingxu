@@ -11,23 +11,9 @@ const WORD_COUNT_OPTIONS=[
   ['custom','自定义字数…'],
 ];
 
-const STARTER_PROMPTS=[
-  '先把这集梳理成 2～3 条互相独立又可衔接的 3 分钟故事线大纲，先别写正文。',
-  '请写出第 1 集解说文案正文（约 1300 字，包含“原画：”真实台词），结尾留好悬念方便衔接下一集。',
-  '挑出本集最狠、最有反差的几句原片台词，建议几种开场明暗钩方案。',
-];
-
-const QUICK_INSERTS=[
-  ['写第1集','请写出第 1 集完整解说文案正文（包含“原画：”真实台词）。'],
-  ['接下一集','请承接上一集的结尾悬念，写出下一集完整解说文案正文（包含“原画：”真实台词）。'],
-  ['扩写到1500字','上面这版篇幅偏短。请保留主线和“原画：”台词，把每个核心场景的前因、人物动作神态、对白铺垫和旁白心理判断写透，扩写到纯解说旁白 1450～1600 字再完整输出一版。'],
-  ['再毒舌一点','整体剧情不错，请把旁白改得更口语、更毒舌一点，保留“原画：”台词。'],
-  ['压缩字数','篇幅偏长，请精简中段过渡，把纯旁白控制在 1300 字左右重新输出一版。'],
-];
-
 const scriptKeyOf=text=>{const s=String(text||'').trim();return `${s.length}:${s.slice(0,40)}:${s.slice(-40)}`;};
 
-export default function InspirationAgent({api,native,project,resetSeq=0,modelRefreshKey=1,onDraftChange,onImportSource,onProjectChange,onCompleteMatch,runTool,job,onDismissJob,notify,onOpenModelConfig,onOpenVoiceStudio}){
+export default function InspirationAgent({api,native,project,active=true,resetSeq=0,modelRefreshKey=1,voiceRefreshKey=1,onDraftChange,onImportSource,onProjectChange,onCompleteMatch,runTool,job,onDismissJob,notify,onOpenModelConfig,onOpenVoiceStudio}){
   const [modelConfig,setModelConfig]=useState({baseUrl:'',model:'',hasKey:false,chatModels:[],chat:{baseUrl:'',model:'',hasKey:false}});
   const [promptState,setPromptState]=useState({selectedId:'',wordCount:'1800-2500',customWordCount:1800,presets:[]});
   const [promptName,setPromptName]=useState('');
@@ -47,6 +33,7 @@ export default function InspirationAgent({api,native,project,resetSeq=0,modelRef
   const [ttsState,setTtsState]=useState({selectedPresetId:'',presets:[],speed:1,volume:1,inferMode:'快速推理',health:{running:false}});
   const [useExistingVoice,setUseExistingVoice]=useState(false);
   const chatEndRef=useRef(null);
+  const lastResetSeqRef=useRef(resetSeq);
 
   const disabled=Boolean(job?.running);
   const stats=useMemo(()=>parseScriptSummary(scriptText),[scriptText]);
@@ -83,7 +70,8 @@ export default function InspirationAgent({api,native,project,resetSeq=0,modelRef
   const activeChatOption=modelOptions.find(o=>o.name===selectedModelName)||modelOptions[0]||null;
 
   useEffect(()=>{loadAll();},[]);
-  useEffect(()=>{if(native&&modelRefreshKey)api('getModelSettings').then(setModelConfig).catch(()=>{});},[modelRefreshKey]);
+  useEffect(()=>{if(native&&active&&modelRefreshKey)api('getModelSettings').then(setModelConfig).catch(()=>{});},[active,modelRefreshKey]);
+  useEffect(()=>{if(native&&active&&voiceRefreshKey)api('getTtsState').then(setTtsState).catch(()=>{});},[active,voiceRefreshKey]);
   useEffect(()=>{
     if(!modelOptions.length)return;
     if(!selectedModelName||!modelOptions.some(o=>o.name===selectedModelName)){
@@ -95,7 +83,8 @@ export default function InspirationAgent({api,native,project,resetSeq=0,modelRef
   useEffect(()=>{setMessages(Array.isArray(project?.agentMessages)?project.agentMessages:[]);},[project?.id,project?.agentMessages]);
   useEffect(()=>{chatEndRef.current?.scrollIntoView({behavior:'smooth'});},[messages.length]);
   useEffect(()=>{
-    if(!resetSeq)return;
+    if(resetSeq===lastResetSeqRef.current)return;
+    lastResetSeqRef.current=resetSeq;
     setScriptText('');
     setMessages([]);
     setChatInput('');
@@ -361,7 +350,7 @@ export default function InspirationAgent({api,native,project,resetSeq=0,modelRef
     </button>
   </div>;
 
-  return <section className="studio-workspace" onDragOver={e=>e.preventDefault()} onDrop={dropSource}>
+  return <section className="studio-workspace" style={active?undefined:{display:'none'}} aria-hidden={!active} onDragOver={e=>e.preventDefault()} onDrop={dropSource}>
     <div className="studio-header">
       <div>
         <span className="eyebrow">映序 / 原片索引对话创作工作台</span>
@@ -460,9 +449,6 @@ export default function InspirationAgent({api,native,project,resetSeq=0,modelRef
             {messages.length===0?<div className="agent-chat-empty">
               <Sparkles size={22}/>
               <strong>{sourceIndexed?'索引已就绪，可以直接开始对话创作':'在上方点击「建立原片索引」后即可在此对话创作'}</strong>
-              <div className="starter-chips">
-                {STARTER_PROMPTS.map((text,i)=><button key={i} type="button" className="starter-chip" disabled={disabled||!sourceIndexed} onClick={()=>sendMessage(text)}>{text}</button>)}
-              </div>
             </div>:messages.map(msg=>{
               const replyChars=msg.role==='assistant'?String(msg.content||'').replace(/\s+/g,'').length:0;
               return <div key={msg.id} className={`chat-bubble-row ${msg.role==='user'?'is-user':'is-assistant'}`}>
@@ -479,9 +465,6 @@ export default function InspirationAgent({api,native,project,resetSeq=0,modelRef
           </div>
 
           <div className="agent-chat-composer">
-            <div className="quick-insert-row">
-              {QUICK_INSERTS.map(([label,text])=><button key={label} type="button" className="quick-pill" disabled={disabled} onClick={()=>setChatInput(text)}>{label}</button>)}
-            </div>
             <div className="chat-composer-shell">
               <textarea
                 rows={6}
