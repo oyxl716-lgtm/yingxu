@@ -25,8 +25,8 @@ test('parallel saves preserve all recent records, deduplicate reopens and show m
   const store=recentProjects(path.join(root,'data'));
   const a=path.join(root,'a.yingxu'),b=path.join(root,'b.yingxu');await fs.writeFile(a,'original project');
   await Promise.all([store.remember(a,'A'),store.remember(b,'B')]);
-  await store.remember(a,'新的项目名');const list=await store.list();assert.equal(list.length,2);
-  assert.equal(list[0].path,a);assert.equal(list[0].name,'新的项目名');assert.equal(list[0].available,true);
+  await store.remember(a,'新的项目名','proj-a');const list=await store.list();assert.equal(list.length,2);
+  assert.equal(list[0].path,a);assert.equal(list[0].name,'新的项目名');assert.equal(list[0].projectId,'proj-a');assert.equal(list[0].available,true);
   assert.equal(list.find(x=>x.path===b).available,false);
   await store.remove(b);await store.clear();assert.equal(await fs.readFile(a,'utf8'),'original project');
   assert.equal((await fs.readdir(path.join(root,'data'))).filter(x=>x.endsWith('.tmp')).length,0);

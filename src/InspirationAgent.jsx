@@ -34,6 +34,8 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
   const [useExistingVoice,setUseExistingVoice]=useState(false);
   const chatEndRef=useRef(null);
   const lastResetSeqRef=useRef(resetSeq);
+  const activeProjectIdRef=useRef(project?.id||'');
+  activeProjectIdRef.current=project?.id||'';
 
   const disabled=Boolean(job?.running);
   const stats=useMemo(()=>parseScriptSummary(scriptText),[scriptText]);
@@ -187,6 +189,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
     const userMsg={id:`u-${Date.now()}`,role:'user',content,createdAt:Date.now()};
     const nextMessages=[...messages,userMsg];
     const previousMessages=messages;
+    const launchedId=project.id;
     setMessages(nextMessages);
     setModelMenuOpen(false);
     if(overrideText===undefined)setChatInput('');
@@ -196,17 +199,24 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
         prompt:'',
         wordCount:'',
         modelName:chosenModel,
-      }));
+      }),launchedId);
       if(res?.project){
         onProjectChange(res.project);
-        if(Array.isArray(res.project.agentMessages))setMessages(res.project.agentMessages);
-      }else{
+        if(activeProjectIdRef.current===launchedId&&Array.isArray(res.project.agentMessages))setMessages(res.project.agentMessages);
+        if(res.truncated){
+          notify(res.finishReason==='length'||res.finishReason==='max_tokens'
+            ?'提示：本次回复达到长度上限，后半段未显示完整；可直接发送“继续”让 AI 接着写。'
+            :'提示：连接中途结束导致后半段未收全，可直接发送“继续”或再试一次。','error');
+        }
+      }else if(activeProjectIdRef.current===launchedId){
         setMessages(previousMessages);
         if(overrideText===undefined)setChatInput(content);
       }
     }catch{
-      setMessages(previousMessages);
-      if(overrideText===undefined)setChatInput(content);
+      if(activeProjectIdRef.current===launchedId){
+        setMessages(previousMessages);
+        if(overrideText===undefined)setChatInput(content);
+      }
     }
   };
 
@@ -385,7 +395,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
             {agentMode==='chat'&&<div className={`inline-index-pill ${chaptersCount>0?'is-ready':''}`}>
               <Database size={13}/>
               <span>{chaptersCount>0?`已索引 ${chaptersCount} 段 · ${dialogueCount} 句对白`:dialogueCount>0?`已识别 ${dialogueCount} 句对白（待建画面索引）`:'未建立原片索引'}</span>
-              <InfoTip place="bottom" text={chaptersCount>0?'同片索引已缓存复用，在下方直接对话拆集、写稿、修改无需重新看片。':'建立原片画面与对白索引后，可在对话框里直接自由创作并自动输出“原画：”固定格式。'}/>
+              <InfoTip place="bottom" text={chaptersCount>0?'同片索引已缓存复用，在下方直接对话无需重新看片。':'建立原片画面与对白索引后，可在下方对话框自由对话（无前置提示词限制）。'}/>
             </div>}
           </div>
           <div className="agent-source-actions">
@@ -415,7 +425,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
           <span className="agent-mode-meta">
             {agentMode==='auto'
               ?<>一键按规范看片写稿，直接填入右侧<InfoTip place="bottom" text="适合一次性直接出稿：选好写作规范后点右下角「看片自动创作文案」，会自动识片、写稿并直接填入右侧固定格式文案区。"/></>
-              :<>只基于原片索引与原画排版格式对话<InfoTip place="bottom" text="纯对话创作：不加载自动文案那边的写作规范，完全以你在对话框下的指令为准，生成正文自动带“原画：”固定排版格式。"/></>}
+              :<>纯对话创作，完全以你输入的提示词为准<InfoTip place="bottom" text="无前置提示词限制：仅随附当前原片的画面与对白索引作为参考资料，所有任务要求、风格与输出格式完全由你在对话框的输入决定。"/></>}
           </span>
         </div>
 
@@ -441,7 +451,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
           </div>
         </div>:<>
           <div className="agent-chat-head">
-            <span className="heading-with-tip">原片创作对话（{messages.length?`已对话 ${Math.ceil(messages.length/2)} 轮`:'等待开始'}）<InfoTip place="right" text="每次回复仅基于全片索引、原画固定排版格式与你的对话指令创作；满意后点「采用到右侧文案区」即可配音剪辑。"/></span>
+            <span className="heading-with-tip">原片创作对话（{messages.length?`已对话 ${Math.ceil(messages.length/2)} 轮`:'等待开始'}）<InfoTip place="right" text="仅附上已索引的原片画面与对白作为参考资料，无前置提示词；满意后点「采用到右侧文案区」即可配音剪辑。"/></span>
             {messages.length>0&&<button className="text-button" onClick={clearChat} disabled={disabled}><Trash2 size={12}/>清空对话</button>}
           </div>
 
@@ -471,7 +481,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
                 value={chatInput}
                 onChange={e=>setChatInput(e.target.value)}
                 onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMessage();}}}
-                placeholder={sourceIndexed?'输入指令，例如：“先给我列 3 条 3 分钟故事线大纲” 或 “写第 1 集，约 1500 字，口语犀利一点”':'请先在顶部点击「建立原片索引」…'}
+                placeholder={sourceIndexed?'输入你的指令或提示词，完全按你的要求执行…':'请先在顶部点击「建立原片索引」…'}
                 disabled={disabled}
               />
               <div className="chat-composer-bar">

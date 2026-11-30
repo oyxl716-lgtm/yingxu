@@ -11,6 +11,7 @@ function recentProjects(userData){
   const normalize=items=>{
     const seen=new Set();
     return items.filter(valid).map(item=>({path:item.path,name:String(item.name||path.basename(item.path,'.yingxu')),
+      ...(item.projectId?{projectId:String(item.projectId)}:{}),
       openedAt:typeof item.openedAt==='string'?item.openedAt:null,recovery:Boolean(item.recovery)}))
       .filter(item=>{const id=key(item.path);if(seen.has(id))return false;seen.add(id);return true;})
       .sort((a,b)=>(Date.parse(b.openedAt)||0)-(Date.parse(a.openedAt)||0)).slice(0,50);
@@ -31,9 +32,9 @@ function recentProjects(userData){
       try{const stat=await fs.stat(candidate);return stat.isFile()?{path:candidate,openedAt:stat.mtime.toISOString(),size:stat.size}:null;}catch{return null;}
     }))).filter(Boolean).sort((a,b)=>Date.parse(b.openedAt)-Date.parse(a.openedAt)).slice(0,50);
     const projects=await Promise.all(existing.map(async item=>{
-      let name;
-      if(item.size<10*1024*1024)try{name=JSON.parse(await fs.readFile(item.path,'utf8')).name;}catch{}
-      return {...item,name,recovery:key(path.dirname(item.path))===key(recoveryDir)};
+      let name,projectId;
+      if(item.size<10*1024*1024)try{const parsed=JSON.parse(await fs.readFile(item.path,'utf8'));name=parsed.name;projectId=parsed.id;}catch{}
+      return {...item,name,...(projectId?{projectId}:{}),recovery:key(path.dirname(item.path))===key(recoveryDir)};
     }));
     return write(normalize(projects));
   }
@@ -51,10 +52,12 @@ function recentProjects(userData){
       let available=false;try{available=(await fs.stat(item.path)).isFile();}catch{}
       return {...item,available};
     }))),
-    remember:(projectFile,name)=>serial(async()=>{
+    remember:(projectFile,name,projectId)=>serial(async()=>{
       if(!valid({path:projectFile}))throw new Error('请选择 .yingxu 项目文件。');
       const items=await read();
-      return write(normalize([{path:projectFile,name,openedAt:new Date().toISOString(),
+      const existing=items.find(item=>key(item.path)===key(projectFile));
+      const cleanId=projectId?String(projectId):(existing?.projectId||'');
+      return write(normalize([{path:projectFile,name,...(cleanId?{projectId:cleanId}:{}),openedAt:new Date().toISOString(),
         recovery:key(path.dirname(projectFile))===key(path.join(userData,'recovery'))},...items.filter(item=>key(item.path)!==key(projectFile))]));
     }),
     remove:projectFile=>serial(async()=>{

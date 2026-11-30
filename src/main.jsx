@@ -22,6 +22,7 @@ const api=async(name,...args)=>{
   if(name==='toolsStatus')return {asr:true,draft:true,models:['tiny','small','large-v3'],preview:true};
   if(name==='getModelSettings')return {baseUrl:'',model:'',hasKey:false,chatModels:[],chat:{baseUrl:'',model:'',hasKey:false}};
   if(name==='recentProjects')return [];
+  if(name==='getTasksState')return {};
   if(name==='getUpdateState')return {status:'idle',currentVersion:'0.6.2',latestVersion:'',progress:0,message:''};
   throw new Error('请在映序桌面程序中使用此功能。');
 };
@@ -40,13 +41,13 @@ function App(){
   const [sourceTime,setSourceTime]=useState(0),[voiceTime,setVoiceTime]=useState(0),[marks,setMarks]=useState({start:'00:00:00.00',end:'00:00:15.00'});
   const [dirty,setDirty]=useState(false),[savedPath,setSavedPath]=useState(null),[savedAt,setSavedAt]=useState(null);
   const [modal,setModal]=useState(null),[assetFilter,setAssetFilter]=useState('all'),[zoom,setZoom]=useState(1),[exportState,setExportState]=useState(null);
-  const [toolJob,setToolJob]=useState(null),[toolTab,setToolTab]=useState('recognition');
+  const [toolJob,setToolJob]=useState(null),[projectTasks,setProjectTasks]=useState({}),[toolTab,setToolTab]=useState('recognition');
   const [workspace,setWorkspace]=useState('editor');
   const [resetSeq,setResetSeq]=useState(0);
   const agentDraftRef=useRef('');
   const [updateState,setUpdateState]=useState({status:'idle',currentVersion:'0.6.2',latestVersion:'',progress:0,message:''});
   const [rename,setRename]=useState(false),[isVoicePlaying,setIsVoicePlaying]=useState(false);
-  const [exportMenu,setExportMenu]=useState(false);
+  const [exportMenu,setExportMenu]=useState(false),[draftNameInput,setDraftNameInput]=useState('');
   const history=useRef({undo:[],redo:[]}),[historyTick,setHistoryTick]=useState(0),[replaceClipId,setReplaceClipId]=useState(null);
   const player=useRef(null),voicePlayer=useRef(null),stage=useRef(null),projectRef=useRef(project),selectedRef=useRef(selected),modeRef=useRef(mode),toastTimer=useRef(null),audition=useRef(false);
   const clips=project?.clips||[],clip=clips.find(c=>c.id===selected),clipIndex=clips.findIndex(c=>c.id===selected);
@@ -70,31 +71,81 @@ function App(){
   },[selected,clip?.start,clip?.end,project?.source?.path]);
   useEffect(()=>{if(native)return window.yingxu.onProgress(data=>setExportState(s=>({...s,...data})));},[]);
   useEffect(()=>{if(native)api('setDirty',dirty).catch(()=>{});},[dirty]);
-  useEffect(()=>{if(native)return window.yingxu.onToolProgress(data=>setToolJob(s=>({...s,...data,running:true})));},[]);
+  useEffect(()=>{if(native)return window.yingxu.onToolProgress(data=>{
+    const key=data.projectId||'__global__';
+    setProjectTasks(prev=>({...prev,[key]:{...prev[key],...data,key,projectId:data.projectId||'',running:true,error:false}}));
+    if(!data.projectId||data.projectId===projectRef.current?.id)setToolJob(s=>({...s,...data,running:true}));
+  });},[]);
+  useEffect(()=>{
+    if(!native)return;
+    api('getTasksState').then(map=>{if(map&&typeof map==='object')setProjectTasks(map);}).catch(()=>{});
+    return window.yingxu.onTasksState(map=>{if(map&&typeof map==='object')setProjectTasks(map);});
+  },[]);
   useEffect(()=>{api('getUpdateState').then(setUpdateState).catch(()=>{});if(native)return window.yingxu.onUpdateState(setUpdateState);},[]);
-  useEffect(()=>{if(native)return window.yingxu.onProjectPatch(patched=>{projectRef.current=patched;setProject(patched);setDirty(true);});},[]);
-  const runTool=async(label,fn)=>{setToolJob({label,progress:0,running:true});try{const result=await fn();setToolJob({label:result===null?'已取消操作':'任务完成',progress:result===null?0:1,running:false});return result;}catch(error){setToolJob(job=>({...job,label:error.message,running:false,error:true}));notice(error.message,'error');throw error;}};
-  const checkDiscard=()=>{if(toolJob?.running||exportState?.running){notice('请先等待当前任务完成，或取消任务。');return false;}return !dirty||window.confirm('当前修改尚未保存，是否放弃这些修改？');};
-  const loadDemo=()=>{if(checkDiscard())action('正在读取示例素材',async()=>accept(await api('demo')));};
+  useEffect(()=>{if(native)return window.yingxu.onProjectPatch(patched=>{
+    if(!patched?.id||patched.id!==projectRef.current?.id)return;
+    projectRef.current=patched;setProject(patched);setDirty(true);
+  });},[]);
+  const runTool=async(label,fn,explicitPid)=>{
+    const pid=explicitPid!==undefined?explicitPid:(projectRef.current?.id||'__global__');
+    const pname=pid!=='__global__'?(projectRef.current?.name||''):'';
+    setProjectTasks(prev=>({...prev,[pid]:{...prev[pid],key:pid,projectId:pid==='__global__'?'':pid,name:pname,label,progress:0,running:true,error:false}}));
+    if(pid==='__global__'||pid===projectRef.current?.id)setToolJob({projectId:pid==='__global__'?'':pid,label,progress:0,running:true});
+    try{
+      const result=await fn();
+      const doneState={projectId:pid==='__global__'?'':pid,name:pname,label:result===null?'已取消操作':'任务完成',progress:result===null?0:1,running:false,error:false,completedAt:Date.now()};
+      setProjectTasks(prev=>({...prev,[pid]:{...prev[pid],...doneState}}));
+      if(pid==='__global__'||pid===projectRef.current?.id)setToolJob(doneState);
+      return result;
+    }catch(error){
+      const errState={projectId:pid==='__global__'?'':pid,name:pname,label:error.message,progress:0,running:false,error:true,completedAt:Date.now()};
+      setProjectTasks(prev=>({...prev,[pid]:{...prev[pid],...errState}}));
+      if(pid==='__global__'||pid===projectRef.current?.id)setToolJob(errState);
+      notice(pid!=='__global__'&&pid!==projectRef.current?.id&&pname?`「${pname}」${error.message}`:error.message,'error');
+      throw error;
+    }
+  };
+  const applyProjectUpdate=(next,mode='change')=>{
+    if(!next)return;
+    if(next.id===projectRef.current?.id){
+      if(mode==='install')installTimeline(next);
+      else change(next);
+    }else{
+      notice(`项目「${next.name||'未命名项目'}」后台任务已完成，可在「最近项目」中切换查看`);
+    }
+  };
+  const dismissJob=()=>{
+    setToolJob(null);
+    const pid=projectRef.current?.id;
+    if(pid)setProjectTasks(prev=>{if(!prev[pid]||prev[pid].running)return prev;const next={...prev};delete next[pid];return next;});
+  };
+  const archiveCurrentIfNeeded=async()=>{
+    const cur=projectRef.current;
+    if(!native||!cur)return false;
+    const hasContent=Boolean(cur.source||cur.voice||cur.script||cur.clips?.length||cur.agentMessages?.length||agentDraftRef.current?.trim()||projectTasks[cur.id]?.running);
+    if(!hasContent)return false;
+    const res=await api('archiveToRecent',cur,savedPath,agentDraftRef.current);
+    return Boolean(res?.archived);
+  };
+  const checkDiscard=()=>{if(exportState?.running){notice('请先等待视频导出完成，或取消导出。');return false;}return !dirty||window.confirm('当前修改尚未保存，是否放弃这些修改？');};
+  const loadDemo=()=>{if(checkDiscard())action('正在读取示例素材',async()=>{await archiveCurrentIfNeeded();agentDraftRef.current='';accept(await api('demo'));});};
   const newProject=()=>{
-    if(toolJob?.running||exportState?.running){notice('请先等待当前任务完成，或取消任务。');return;}
+    if(exportState?.running){notice('请先等待视频导出完成，或取消导出。');return;}
     action('正在保存并新建项目',async()=>{
-      let archived=false;
-      if(native){
-        const res=await api('archiveToRecent',projectRef.current,savedPath,agentDraftRef.current);
-        archived=Boolean(res?.archived);
-      }
+      const cur=projectRef.current;
+      const wasRunning=Boolean(cur?.id&&projectTasks[cur.id]?.running);
+      const archived=await archiveCurrentIfNeeded();
       agentDraftRef.current='';
       accept(await api('newProject'));
       setToolJob(null);
       setResetSeq(n=>n+1);
-      notice(archived?'原项目已自动保存到最近项目，已新建空白项目':'已新建空白项目');
+      notice(wasRunning?'原项目已保存并在后台继续运行，已新建空白项目':(archived?'原项目已自动保存到最近项目，已新建空白项目':'已新建空白项目'));
     });
   };
   const importFolder=()=>{if(checkDiscard())action('正在读取素材和文案',async()=>{const p=await api('importFolder');if(p){accept(p);setDirty(true);notice('素材已导入，可以开始标记片段');}});};
-  const importFile=(kind,path)=>{if(toolJob?.running||exportState?.running){notice('请先等待当前任务完成，或取消任务。');return;}return action('正在导入素材',async()=>{const p=await api('importFile',kind,projectRef.current,path);if(p){const keep=selectedRef.current;accept(p,savedPath);if(kind!=='source')setSelected(keep);setDirty(true);notice('素材已导入');}});};
-  const openProject=()=>{if(checkDiscard())action('正在打开项目',async()=>{const result=await api('open');if(result){accept(result.project,result.path);setModal(null);notice('项目已打开');}});};
-  const openRecentProject=file=>{if(checkDiscard())action('正在打开项目',async()=>{const result=await api('openRecentProject',file);accept(result.project,result.path);setModal(null);notice('项目已打开');});};
+  const importFile=(kind,path)=>{if(currentTask?.running||exportState?.running){notice('当前项目有任务正在运行，请等待完成或取消后再替换素材；也可以点右上角「新建项目」并行处理其他片子。');return;}return action('正在导入素材',async()=>{const p=await api('importFile',kind,projectRef.current,path);if(p){const keep=selectedRef.current;accept(p,savedPath);if(kind!=='source')setSelected(keep);setDirty(true);notice('素材已导入');}});};
+  const openProject=()=>{if(exportState?.running){notice('请先等待视频导出完成，或取消导出。');return;}action('正在打开项目',async()=>{await archiveCurrentIfNeeded();const result=await api('open');if(result){agentDraftRef.current='';accept(result.project,result.path);setToolJob(result.task||null);setModal(null);notice('项目已打开');}});};
+  const openRecentProject=file=>{if(exportState?.running){notice('请先等待视频导出完成，或取消导出。');return;}action('正在切换项目',async()=>{await archiveCurrentIfNeeded();const result=await api('openRecentProject',file);agentDraftRef.current='';accept(result.project,result.path);setToolJob(result.task||null);setModal(null);notice(result.task?.running?`已切换到「${result.project.name}」（后台任务进行中）`:'项目已打开');});};
   const showRecentProjects=()=>{setExportMenu(false);player.current?.pause();voicePlayer.current?.pause();setModal('recent');};
   const saveProject=(closeAfter=false)=>action('正在保存项目',async()=>{const result=await api('save',projectRef.current,savedPath);if(result){setSavedPath(result.path);setSavedAt(result.savedAt);setDirty(false);notice('项目已保存');if(closeAfter===true)await api('finishClose');}});
   const exportProject=async()=>{
@@ -103,11 +154,19 @@ function App(){
     setExportState({progress:0,label:'请选择导出位置',running:true});
     try{const result=await api('export',projectRef.current);if(result){setExportState({progress:1,label:'视频已导出',running:false,result});notice('视频导出完成');}else setExportState(null);}catch(error){setExportState(null);notice(error.message,'error');}
   };
-  const exportToJianying=async()=>{
+  const exportToJianying=()=>{
     setExportMenu(false);player.current?.pause();voicePlayer.current?.pause();setPlaying(false);
+    setDraftNameInput(projectRef.current?.name||'');
+    setModal('exportDraft');
+  };
+  const confirmExportToJianying=async e=>{
+    e?.preventDefault?.();
+    const chosenName=draftNameInput.trim();
+    if(!chosenName){notice('请输入剪映草稿名称','error');return;}
+    setModal(null);
     try{
-      const result=await runTool('导出到剪映',()=>api('exportDraft',projectRef.current));
-      if(result){setExportState({progress:1,label:result.registered?'已导出到剪映':'草稿已保存，尚未加入剪映列表',running:false,result:{...result,isDraft:true}});if(result.registered)notice('导出成功，打开剪映即可在草稿列表找到。');}
+      const result=await runTool('导出到剪映',()=>api('exportDraft',projectRef.current,chosenName));
+      if(result){setExportState({progress:1,label:result.registered?`已导出「${result.name}」到剪映`:'草稿已保存，尚未加入剪映列表',running:false,result:{...result,isDraft:true}});if(result.registered)notice(`导出成功（${result.name}），打开剪映即可在草稿列表找到。`);}
     }catch{}
   };
   const registerExportDraft=async()=>{
@@ -244,7 +303,11 @@ function App(){
     await importFile(kind,filePath);
   };
   const toggleVoice=()=>{if(!voicePlayer.current)return;if(isVoicePlaying)voicePlayer.current.pause();else{audition.current=true;player.current?.pause();voicePlayer.current.currentTime=0;voicePlayer.current.play().catch(()=>notice('配音播放失败','error'));}};
-  const disabled=Boolean(busy)||exportState?.running||toolJob?.running;
+  const currentTask=(project?.id&&projectTasks[project.id])||null;
+  const globalTask=projectTasks['__global__']||null;
+  const activeJob=(currentTask&&(currentTask.running||currentTask.error))?currentTask:(globalTask&&(globalTask.running||globalTask.error))?globalTask:(toolJob?.running||toolJob?.error?toolJob:null);
+  const runningProjects=Object.values(projectTasks).filter(t=>t.running&&t.projectId);
+  const disabled=Boolean(busy)||exportState?.running||Boolean(activeJob?.running);
   const hasSource=Boolean(project?.source);
 
   return <div className="app-shell" onDragOver={e=>e.preventDefault()} onDrop={drop}>
@@ -265,8 +328,10 @@ function App(){
         <div className="project-title-wrap">{rename?<input className="rename-input" autoFocus value={project?.name||''} onChange={e=>change(p=>({...p,name:e.target.value}))} onBlur={()=>setRename(false)} onKeyDown={e=>{if(e.key==='Enter')setRename(false);}}/>:<button className="project-title" onClick={()=>setRename(true)} title="重命名项目">{project?.name||'影视解说工作台'}<ChevronDown size={13}/></button>}
         <span className="save-status"><span className={`status-dot ${dirty?'unsaved':''}`}/>{busy?'正在准备':dirty?'有未保存的修改':savedAt?'已保存到本机':savedPath?'已打开项目':project?.demo?'试剪项目 · 本次素材':'本地项目'}</span></div>
       </div>
-      <div className="top-actions"><IconButton icon={FilePlus2} label="新建项目" onClick={newProject} disabled={disabled}/><IconButton icon={FolderOpen} label="打开项目" onClick={openProject} disabled={disabled}/><span className="toolbar-divider"/>
-        <button className="button recent-projects-button" onClick={showRecentProjects} disabled={disabled}><Clock3 size={15}/>最近项目</button>
+      <div className="top-actions"><IconButton icon={FilePlus2} label="新建项目" onClick={newProject} disabled={Boolean(busy)||exportState?.running}/><IconButton icon={FolderOpen} label="打开项目" onClick={openProject} disabled={Boolean(busy)||exportState?.running}/><span className="toolbar-divider"/>
+        <button className="button recent-projects-button" onClick={showRecentProjects} disabled={Boolean(busy)||exportState?.running} title={runningProjects.length?`有 ${runningProjects.length} 个项目正在后台运行`:'查看或切换最近项目'}>
+          <Clock3 size={15}/>最近项目{runningProjects.length>0&&<span className="recent-running-badge"><LoaderCircle size={11} className="spin"/>{runningProjects.length}</span>}
+        </button>
         <button className="button secondary" onClick={()=>saveProject()} disabled={!project||disabled}><Save size={15}/>保存项目</button>
         <div className="export-menu-wrap"><button className="button primary" aria-haspopup="menu" aria-expanded={exportMenu} onClick={()=>setExportMenu(value=>!value)} disabled={!clips.length||disabled}><ArrowUpRight size={16}/>导出<ChevronDown size={13}/></button>{exportMenu&&<><button className="menu-dismiss" tabIndex={-1} aria-label="收起导出菜单" onClick={()=>setExportMenu(false)}/><div className="export-menu" role="menu"><button role="menuitem" onClick={exportProject}><Film size={17}/><span><strong>导出视频</strong><small>生成 MP4 视频文件</small></span></button><button role="menuitem" onClick={exportToJianying}><ArrowUpRight size={17}/><span><strong>导出到剪映</strong><small>生成可继续精剪的草稿</small></span></button></div></>}</div></div>
     </header>
@@ -278,16 +343,16 @@ function App(){
       voiceRefreshKey={modal==='voice'?0:1}
       onDraftChange={text=>{agentDraftRef.current=text;}}
       onImportSource={explicitPath=>importFile('source',explicitPath)}
-      onProjectChange={p=>{change(p);}}
-      onCompleteMatch={p=>{installTimeline(p);setWorkspace('editor');}}
-      runTool={runTool} job={toolJob} onDismissJob={()=>setToolJob(null)} notify={notice}
+      onProjectChange={p=>applyProjectUpdate(p,'change')}
+      onCompleteMatch={p=>applyProjectUpdate(p,'install')}
+      runTool={runTool} job={activeJob} onDismissJob={dismissJob} notify={notice}
       onOpenModelConfig={()=>{setToolTab('model');setModal('tools');}}
       onOpenVoiceStudio={()=>{setModal('voice');}}/>
 
     {workspace==='voice'&&<VoiceStudio api={api} native={native} project={project}
       resetSeq={resetSeq}
-      onProjectChange={p=>{change(p);}}
-      runTool={runTool} job={toolJob} notify={notice}
+      onProjectChange={p=>applyProjectUpdate(p,'change')}
+      runTool={runTool} job={activeJob} notify={notice}
       onGoAgent={()=>{setWorkspace('agent');setModal(null);}}
       onGoEditor={()=>{setWorkspace('editor');setModal(null);}}/>}
 
@@ -364,14 +429,25 @@ function App(){
     <footer className="statusbar"><span><span className="status-dot"/>{env.ffmpeg?'视频引擎就绪':'正在检查视频引擎'}<span className="status-separator">/</span>{native?'本地桌面版':'浏览器预览'}</span><span>映序 {env.version||'0.6.2'} <span className="status-separator">·</span> 解说剪辑工作台</span></footer>
     {project?.voice&&<audio ref={voicePlayer} src={project.voice.url} onPlay={()=>setIsVoicePlaying(true)} onPause={()=>setIsVoicePlaying(false)} onEnded={()=>setIsVoicePlaying(false)} muted={muted}/>}
     {toast&&<div className={`toast ${toast.type}`} role="status">{toast.type==='error'?<X size={17}/>:<CheckCircle2 size={17}/>}<span>{toast.text}</span><button onClick={()=>setToast(null)} aria-label="关闭提示"><X size={14}/></button></div>}
-    {(toolJob?.running||toolJob?.error)&&modal!=='tools'&&<div className={`global-tool-progress ${toolJob.error?'is-error':''}`}>{toolJob.error?<AlertCircle size={17}/>:<LoaderCircle size={17} className="spin"/>}<strong>{toolJob.error?`执行中断：${toolJob.label}`:toolJob.label}</strong><span>{toolJob.error?'已保留已完成进度':`${Math.round((toolJob.progress||0)*100)}%`}</span>{toolJob.running?<button onClick={()=>api('cancelTool')}>取消</button>:<button onClick={()=>setToolJob(null)}>关闭</button>}<div className="progress-track"><span style={{width:`${(toolJob.progress||0)*100}%`}}/></div></div>}
-    {exportState&&<div className={`export-progress ${exportState.result?.isDraft?'draft-export-state':''}`}><div className="export-progress-heading">{exportState.running?<LoaderCircle size={18} className="spin"/>:exportState.result?.isDraft&&!exportState.result.registered?<AlertCircle size={18}/>:<CheckCircle2 size={18}/>}<strong>{exportState.label}</strong><span>{Math.round(exportState.progress*100)}%</span><IconButton icon={X} label={exportState.running?'取消导出':'关闭导出结果'} onClick={()=>exportState.running?api('cancelExport'):setExportState(null)}/></div><div className="progress-track"><span style={{width:`${exportState.progress*100}%`}}/></div>{exportState.result?.isDraft&&!exportState.result.registered&&<><p className="draft-register-note">{exportState.result.registerMessage||'草稿文件已生成，但还没有加入剪映的草稿列表。请完全退出剪映（包括右下角托盘），再点下面按钮。'}</p><button className="button primary draft-register-button" onClick={registerExportDraft} disabled={toolJob?.running}>加入剪映草稿列表</button></>}{exportState.result&&<button className="text-button" onClick={()=>api('reveal',exportState.result.path)}>打开草稿所在位置 <ArrowUpRight size={13}/></button>}</div>}
-    {modal&&<div className="modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setModal(null);}}><section className={`modal ${modal==='script'?'script-modal':''} ${modal==='tools'||modal==='voice'?'tools-modal':''} ${modal==='recent'?'recent-modal':''}`} role="dialog" aria-modal="true" aria-label={{tools:'工具与设置',assets:'导入素材',script:'解说文案',recent:'最近项目',voice:'声音克隆设置'}[modal]}><div className="modal-heading"><div><span className="eyebrow">映序 / 本地工作区</span><h2>{{tools:'工具与设置',assets:'导入素材',script:'解说文案',recent:'最近项目',voice:'声音克隆设置'}[modal]}</h2></div><IconButton icon={X} label="关闭窗口" onClick={()=>setModal(null)}/></div>
-      {modal==='recent'&&<RecentProjects api={api} currentPath={savedPath} onOpen={openRecentProject} onBrowse={openProject} disabled={disabled}/>}
+    {(activeJob?.running||activeJob?.error)&&modal!=='tools'&&<div className={`global-tool-progress ${activeJob.error?'is-error':''}`}>{activeJob.error?<AlertCircle size={17}/>:<LoaderCircle size={17} className="spin"/>}<strong>{activeJob.error?`执行中断：${activeJob.label}`:activeJob.label}</strong><span>{activeJob.error?'已保留已完成进度':`${Math.round((activeJob.progress||0)*100)}%`}</span>{activeJob.running?<button onClick={()=>api('cancelTool',activeJob.projectId||'')}>取消</button>:<button onClick={dismissJob}>关闭</button>}<div className="progress-track"><span style={{width:`${(activeJob.progress||0)*100}%`}}/></div></div>}
+    {exportState&&<div className={`export-progress ${exportState.result?.isDraft?'draft-export-state':''}`}><div className="export-progress-heading">{exportState.running?<LoaderCircle size={18} className="spin"/>:exportState.result?.isDraft&&!exportState.result.registered?<AlertCircle size={18}/>:<CheckCircle2 size={18}/>}<strong>{exportState.label}</strong><span>{Math.round(exportState.progress*100)}%</span><IconButton icon={X} label={exportState.running?'取消导出':'关闭导出结果'} onClick={()=>exportState.running?api('cancelExport'):setExportState(null)}/></div><div className="progress-track"><span style={{width:`${exportState.progress*100}%`}}/></div>{exportState.result?.isDraft&&!exportState.result.registered&&<><p className="draft-register-note">{exportState.result.registerMessage||'草稿文件已生成，但还没有加入剪映的草稿列表。请完全退出剪映（包括右下角托盘），再点下面按钮。'}</p><button className="button primary draft-register-button" onClick={registerExportDraft} disabled={Boolean(activeJob?.running)}>加入剪映草稿列表</button></>}{exportState.result&&<button className="text-button" onClick={()=>api('reveal',exportState.result.path)}>打开草稿所在位置 <ArrowUpRight size={13}/></button>}</div>}
+    {modal&&<div className="modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setModal(null);}}><section className={`modal ${modal==='script'?'script-modal':''} ${modal==='tools'||modal==='voice'?'tools-modal':''} ${modal==='recent'?'recent-modal':''} ${modal==='exportDraft'?'export-draft-modal':''}`} role="dialog" aria-modal="true" aria-label={{tools:'工具与设置',assets:'导入素材',script:'解说文案',recent:'最近项目',voice:'声音克隆设置',exportDraft:'导出到剪映'}[modal]}><div className="modal-heading"><div><span className="eyebrow">映序 / 本地工作区</span><h2>{{tools:'工具与设置',assets:'导入素材',script:'解说文案',recent:'最近项目',voice:'声音克隆设置',exportDraft:'导出到剪映'}[modal]}</h2></div><IconButton icon={X} label="关闭窗口" onClick={()=>setModal(null)}/></div>
+      {modal==='exportDraft'&&<form className="export-draft-form" onSubmit={confirmExportToJianying}>
+        <label className="draft-name-field">
+          <span>剪映草稿名称（在剪映列表中显示的名称）</span>
+          <input autoFocus onFocus={e=>e.target.select()} value={draftNameInput} onChange={e=>setDraftNameInput(e.target.value)} placeholder="例如：海棠依旧 第10集解说" maxLength={80}/>
+        </label>
+        <p className="export-draft-hint">共 {clips.length} 个镜头 · 总时长 {time(total)}。导出前请确认剪映已完全退出（含托盘），若重名会自动在末尾加序号。</p>
+        <div className="export-draft-actions">
+          <button type="button" className="button secondary" onClick={()=>setModal(null)}>取消</button>
+          <button type="submit" className="button primary" disabled={!draftNameInput.trim()}><ArrowUpRight size={15}/>确认导出</button>
+        </div>
+      </form>}
+      {modal==='recent'&&<RecentProjects api={api} currentPath={savedPath} currentId={project?.id} tasks={projectTasks} onOpen={openRecentProject} onBrowse={openProject} onCancelTask={id=>api('cancelTool',id)} disabled={Boolean(busy)||exportState?.running}/>}
       {modal==='assets'&&<><p className="modal-description">选择一个文件夹，或分别加入你的素材。</p><button className="folder-import-large" onClick={()=>{setModal(null);importFolder();}}><FolderInput size={24}/><span><strong>导入素材文件夹</strong><small>自动找到原片、配音和文案</small></span><ArrowRight size={18}/></button><div className="import-options">{[['source',Film,'原片视频','MP4 · MOV · MKV'],['voice',Music2,'解说配音','WAV · MP3 · M4A'],['script',FileText,'解说文案','Word · TXT · Markdown']].map(([kind,Icon,title,description])=><button key={kind} onClick={()=>{setModal(null);importFile(kind);}}><Icon size={21}/><strong>{title}</strong><small>{description}</small><Plus size={15}/></button>)}</div><button className="text-button demo-button" onClick={()=>{setModal(null);loadDemo();}}>打开《海棠依旧》第5集试剪示例 <ArrowRight size={13}/></button></>}
       {modal==='script'&&<><div className="script-modal-meta"><span>{project?.script?.name||'尚未导入文案'}</span><button className="text-button" onClick={()=>importFile('script')}>更换文案 <FolderOpen size={13}/></button></div><div className="full-script">{project?.script?.text||'导入你的 Word 或文本文件，即可在这里对照文案剪辑。'}</div></>}
-      {modal==='voice'&&<VoiceStudio embedded api={api} native={native} project={project} resetSeq={resetSeq} onProjectChange={p=>{change(p);}} runTool={runTool} job={toolJob} notify={notice} onClose={()=>setModal(null)} onGoAgent={()=>setModal(null)} onGoEditor={()=>{setModal(null);setWorkspace('editor');}}/>}
-      {modal==='tools'&&<ToolsPanel onComplete={installTimeline} replaceClipId={replaceClipId} onReplace={(candidate,posterUrl,targetId)=>{editClip({type:'replace',id:targetId||replaceClipId,start:candidate.start,posterUrl});setModal(null);}} api={api} project={project} initialTab={toolTab} job={toolJob} native={native} notify={notice} runTool={runTool} updateState={updateState} onUpdateState={setUpdateState} onChange={value=>{change(value);if(typeof value!=='function'){player.current?.pause();voicePlayer.current?.pause();setSelected(value.clips[0]?.id||null);setSourceTime(value.clips[0]?.start||0);}}} onPreview={segment=>{setModal(null);setMode('source');player.current?.pause();if(player.current)player.current.currentTime=segment.start;setSourceTime(segment.start);}}/>}
+      {modal==='voice'&&<VoiceStudio embedded api={api} native={native} project={project} resetSeq={resetSeq} onProjectChange={p=>applyProjectUpdate(p,'change')} runTool={runTool} job={activeJob} notify={notice} onClose={()=>setModal(null)} onGoAgent={()=>setModal(null)} onGoEditor={()=>{setModal(null);setWorkspace('editor');}}/>}
+      {modal==='tools'&&<ToolsPanel onComplete={p=>applyProjectUpdate(p,'install')} replaceClipId={replaceClipId} onReplace={(candidate,posterUrl,targetId)=>{editClip({type:'replace',id:targetId||replaceClipId,start:candidate.start,posterUrl});setModal(null);}} api={api} project={project} initialTab={toolTab} job={activeJob} native={native} notify={notice} runTool={runTool} updateState={updateState} onUpdateState={setUpdateState} onChange={value=>{change(value);if(typeof value!=='function'){player.current?.pause();voicePlayer.current?.pause();setSelected(value.clips[0]?.id||null);setSourceTime(value.clips[0]?.start||0);}}} onPreview={segment=>{setModal(null);setMode('source');player.current?.pause();if(player.current)player.current.currentTime=segment.start;setSourceTime(segment.start);}}/>}
     </section></div>}
   </div>;
 }

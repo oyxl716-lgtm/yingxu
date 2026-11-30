@@ -261,7 +261,36 @@ async function generateWithOpenAiFrames({source,analysis,config,writerConfig,use
   const plot=summaries.join('\n\n');
   const subtitles=formatDialogueIndex(analysis);
   const prompt=applyTemplatePlaceholders(userPrompt,{plot,subtitles,dramaName:path.parse(source.name).name,wordCount});
-  const finalText=await chatImpl(finalConfig,[{role:'user',content:prompt}],{signal,maxTokens:8192});
+  const startAt=Date.now();
+  let sawDelta=false,lastEmit=0;
+  const waitTimer=setInterval(()=>{
+    if(sawDelta)return;
+    const sec=Math.max(1,Math.floor((Date.now()-startAt)/1000));
+    onProgress?.({progress:Math.min(0.82,0.75+sec*0.002),label:`正在由 ${finalConfig.model} 思考撰写（已等待 ${sec}s）`});
+  },2000);
+  waitTimer.unref?.();
+  let finalText;
+  try{
+    finalText=await chatImpl(finalConfig,[{role:'user',content:prompt}],{
+      signal,
+      stream:true,
+      maxTokens:32768,
+      onDelta:({totalChars,reasoningChars})=>{
+        sawDelta=true;
+        const now=Date.now();
+        if(now-lastEmit<250&&totalChars<20)return;
+        lastEmit=now;
+        if(totalChars>0){
+          onProgress?.({progress:0.84+0.14*(1-Math.exp(-totalChars/1800)),label:`${finalConfig.model} 正在写入文案（已生成 ${totalChars} 字）`});
+        }else if(reasoningChars>0){
+          onProgress?.({progress:0.78+0.06*(1-Math.exp(-reasoningChars/2500)),label:`${finalConfig.model} 正在构思文案（已推理 ${reasoningChars} 字）`});
+        }
+      },
+      onRetry:({attempt})=>onProgress?.({progress:0.75,label:`${finalConfig.model} 响应波动，正在第 ${attempt+1} 次重试…`}),
+    });
+  }finally{
+    clearInterval(waitTimer);
+  }
   onProgress?.({progress:1,label:'文案创作完成'});
   return {text:stripFences(finalText),mode:'openai-frames'};
 }
@@ -419,14 +448,22 @@ function buildChatSystemPrompt({source,analysis,sourceIndex,userPrompt='',wordCo
   const dialogueText=formatDialogueIndex(analysis,36000);
   const cleanPrompt=String(userPrompt||'').trim();
   const cleanCount=String(wordCount||'').trim();
+  if(!cleanPrompt&&!cleanCount){
+    return [
+      `以下仅提供当前视频《${dramaName}》（时长 ${durationLabel}）的画面与对白索引作为参考资料；你的任务目标、角色定位、风格和输出格式完全以用户在对话中的输入为准，无任何前置限制：`,
+      `【原片画面与剧情索引】\n${chapterText||'(暂无画面分段索引)'}`,
+      `【原片对白时间索引】\n${dialogueText||'(暂无对白索引)'}`,
+    ].join('\n\n');
+  }
   const effectiveCount=resolveEffectiveWordCount({userPrompt:cleanPrompt,wordCount:cleanCount,latestUserMessage});
 
   const sections=[
-    `你是影视解说编剧与策划助手。用户已经对原片《${dramaName}》（总时长 ${durationLabel}）建立了完整索引，现在将在对话框里与你多轮协作完成大纲梳理、分集拆解、文案创作与局部修改。`,
-    `【工作方式与输出约定】
-1. 只能基于下方真实索引中的人物、动作、对白和时间线创作，绝不编造原片里没有的剧情。
-2. 当用户在讨论剧情、拆故事线、列大纲、问细节或征求修改意见时，正常清晰回答即可（可以引用大致时间点便于核对）。
-3. 只要用户明确让你写出、改写或定稿「解说文案正文/成稿」，请直接输出成稿并严格遵守以下固定排版格式：\n${FORMAT_CONTRACT}`,
+    `你是用户的原片创作与校对助手。用户已对当前原片《${dramaName}》（总时长 ${durationLabel}）建立了剧情画面与对白索引，将在对话中向你下达具体任务（例如梳理剧情、净化文案、校对错别字与人名、局部修改或撰写解说正文等）。`,
+    `【核心原则 — 你的任务与输出格式必须以用户当轮对话指令为最高优先】
+1. 严格按用户在对话框里要求的目标、步骤和输出格式回复。用户要求做什么（如指出/纠正错别字、对比修正、保留原文结构净化、列大纲、局部微调）就做什么，绝对不要擅自把校对/净化/修改任务变成“重写一篇全新解说文案”。
+2. 若原文案包含当前索引片段中未出现的前情或跨集衔接剧情（例如上一集结尾交代），请尊重并保留原文案的剧情脉络（如有需要仅简短标注“本段未在当前原片索引中出现”），切勿擅自删改或强行用当前集画面重写替代；对于当前原片内的人物姓名、错别字、原片真实台词和动作细节，则对照下方索引逐一校对纠正。
+3. 涉及当前原片《${dramaName}》内的画面与台词时必须忠实依据下方真实索引，不凭空编造本片中不存在的情节。
+4. 仅当用户明确要求你直接写出「用于配音的解说文案完整正文」且未另外指定输出格式时，才按以下固定排版格式输出：\n${FORMAT_CONTRACT}`,
   ];
 
   if(cleanPrompt){
@@ -441,12 +478,9 @@ function buildChatSystemPrompt({source,analysis,sourceIndex,userPrompt='',wordCo
     const originDesc=effectiveCount.origin==='chat'
       ?'本轮用户在对话中明确指定'
       :(effectiveCount.origin==='prompt'?'用户写作规范正文中已明确规定':'界面默认兜底设置');
-    sections.push(`【篇幅与字数达标硬性规则（当前生效依据：${originDesc}）】
-1. 正式出稿时，**纯解说旁白正文（不含“原画：”和角色台词）必须写够 ${effectiveCount.min}～${effectiveCount.max} 字**（目标约 ${effectiveCount.label} 字），绝对不要写到一半草草收尾。
-2. 写足字数不能注水或凑空话，而是把每个核心场景按“前因铺垫 → 人物具体动作神态 → 原片对白 → 旁白拆解动机算计 → 代价与局势升级”写透写细；若当前几场戏篇幅不够，就自然顺延纳入下一场推进戏份。`);
-  }else{
-    sections.push(`【篇幅展开要求】
-正式出稿时，请根据剧情需要完整展开前因、动作反应、对白承接和旁白判断，写透人物选择与冲突升级，切忌用几句概览提前收尾。`);
+    sections.push(`【篇幅与字数达标要求（当前生效依据：${originDesc}）】
+1. 当用户明确要求按此篇幅输出正式解说文案正文时，**纯解说旁白正文（不含“原画：”和角色台词）应尽量写够 ${effectiveCount.min}～${effectiveCount.max} 字**（目标约 ${effectiveCount.label} 字）。
+2. 写足字数不能注水或凑空话，需结合前因铺垫、人物动作神态、对白承接与旁白拆解展开。`);
   }
   sections.push(`【已索引原片资料 — 分时段画面与剧情脉络】\n${chapterText||'(暂无画面分段索引)'}`);
   sections.push(`【已索引原片资料 — 原片真实对白时间索引（挑选“原画：”台词请尽量一字不差使用原话）】\n${dialogueText||'(暂无对白索引)'}`);
@@ -474,14 +508,42 @@ async function chatWithIndex({source,analysis,sourceIndex,config,userPrompt='',w
     wordCount,
     latestUserMessage:history.at(-1).content,
   });
-  const reply=await chatImpl(config,[{role:'system',content:systemPrompt},...history],{
-    signal,
-    stream:true,
-    maxTokens:8192,
-    temperature:0.45,
-    onRetry:({attempt})=>onProgress?.({progress:0,label:`${config.model} 响应较慢或波动，正在第 ${attempt+1} 次重试…`}),
-  });
-  return {reply:stripFences(reply),systemChars:systemPrompt.length};
+  const startAt=Date.now();
+  let sawDelta=false,lastEmit=0,finishMeta=null;
+  onProgress?.({progress:0.04,label:`已发送原片索引，等待 ${config.model} 响应…`});
+  const waitTimer=setInterval(()=>{
+    if(sawDelta)return;
+    const sec=Math.max(1,Math.floor((Date.now()-startAt)/1000));
+    onProgress?.({progress:Math.min(0.14,0.04+sec*0.0025),label:`等待 ${config.model} 首字响应（已等待 ${sec}s）…`});
+  },2000);
+  waitTimer.unref?.();
+  let reply;
+  try{
+    reply=await chatImpl(config,[{role:'system',content:systemPrompt},...history],{
+      signal,
+      stream:true,
+      maxTokens:32768,
+      temperature:0.45,
+      onDelta:({totalChars,reasoningChars})=>{
+        sawDelta=true;
+        const now=Date.now();
+        if(now-lastEmit<250&&totalChars<20)return;
+        lastEmit=now;
+        if(totalChars>0){
+          onProgress?.({progress:0.4+0.56*(1-Math.exp(-totalChars/1800)),label:`${config.model} 正在回复（已生成 ${totalChars} 字）…`});
+        }else if(reasoningChars>0){
+          onProgress?.({progress:0.15+0.24*(1-Math.exp(-reasoningChars/2500)),label:`${config.model} 正在思考（已推理 ${reasoningChars} 字）…`});
+        }
+      },
+      onFinish:meta=>{finishMeta=meta;},
+      onRetry:({attempt})=>onProgress?.({progress:0.03,label:`${config.model} 响应较慢或波动，正在第 ${attempt+1} 次重试…`}),
+    });
+  }finally{
+    clearInterval(waitTimer);
+  }
+  const finishReason=finishMeta?.finishReason||'';
+  const truncated=Boolean(finishReason==='length'||finishReason==='max_tokens'||(finishMeta&&!finishMeta.sawDone&&!finishReason));
+  return {reply:stripFences(reply),systemChars:systemPrompt.length,truncated,finishReason};
 }
 
 module.exports={

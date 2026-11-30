@@ -469,22 +469,35 @@ async function fetchModels(config,{signal,fetchImpl=fetch}={}){
   if(!names.length)throw new Error('中转站返回的模型列表为空。');
   return names;
 }
-async function readChatStream(response,onDelta){
+function apiErrorFromPayload(obj){
+  const err=obj?.error;
+  if(!err)return null;
+  const msg=typeof err==='string'?err:(err.message||JSON.stringify(err));
+  const error=new Error(`模型服务返回错误：${String(msg).slice(0,280)}`);
+  const status=Number(err.status||err.code);
+  error.retryable=(status>=500||status===429||/timeout|overload|rate|busy|temporar|饱和|拥挤|超时|502|503|504|524/i.test(String(msg)));
+  return error;
+}
+async function readChatStream(response,onDelta,onChunk){
   const reader=response.body.getReader();
   const decoder=new TextDecoder('utf-8');
-  let buffer='',text='',reasoningChars=0,rawText='';
+  let buffer='',text='',reasoningChars=0,rawText='',finishReason='',sawDone=false;
   const handleLine=line=>{
     const trimmed=line.trim();
     if(!trimmed||trimmed.startsWith(':'))return;
     if(!trimmed.startsWith('data:'))return;
     const payload=trimmed.slice(5).trim();
-    if(!payload||payload==='[DONE]')return;
+    if(!payload)return;
+    if(payload==='[DONE]'){sawDone=true;return;}
     let chunk;try{chunk=JSON.parse(payload);}catch{return;}
+    const chunkError=apiErrorFromPayload(chunk);
+    if(chunkError)throw chunkError;
     const choice=chunk?.choices?.[0];
+    if(typeof choice?.finish_reason==='string'&&choice.finish_reason)finishReason=choice.finish_reason;
     const delta=choice?.delta;
     const msgContent=typeof choice?.message?.content==='string'?choice.message.content:'';
     const contentDelta=typeof delta?.content==='string'?delta.content:(!text&&msgContent?msgContent:'');
-    const reasoningDelta=typeof delta?.reasoning_content==='string'?delta.reasoning_content:(typeof delta?.reasoning==='string'?delta.reasoning:'');
+    const reasoningDelta=typeof delta?.reasoning_content==='string'?delta.reasoning_content:(typeof delta?.reasoning==='string'?delta.reasoning:(typeof delta?.thinking==='string'?delta.thinking:''));
     if(reasoningDelta)reasoningChars+=reasoningDelta.length;
     if(contentDelta)text+=contentDelta;
     if(contentDelta||reasoningDelta)onDelta?.({contentDelta,reasoningDelta,totalChars:text.length,reasoningChars});
@@ -492,6 +505,7 @@ async function readChatStream(response,onDelta){
   while(true){
     const {done,value}=await reader.read();
     if(done)break;
+    onChunk?.();
     const piece=decoder.decode(value,{stream:true});
     rawText+=piece;
     buffer+=piece;
@@ -505,15 +519,20 @@ async function readChatStream(response,onDelta){
   if(tail){rawText+=tail;buffer+=tail;}
   if(buffer.trim())handleLine(buffer);
   if(!text&&rawText.trim().startsWith('{')){
-    try{
-      const data=JSON.parse(rawText);
+    let data;
+    try{data=JSON.parse(rawText);}catch{}
+    if(data){
+      const payloadError=apiErrorFromPayload(data);
+      if(payloadError)throw payloadError;
       const fallback=data?.choices?.[0]?.message?.content;
-      if(typeof fallback==='string')return fallback;
-    }catch{}
+      if(typeof fallback==='string'){
+        return {text:fallback,reasoningChars,finishReason:data?.choices?.[0]?.finish_reason||finishReason,sawDone:true};
+      }
+    }
   }
-  return text;
+  return {text,reasoningChars,finishReason,sawDone};
 }
-async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,temperature=.1,onRateLimit,onRetry,onDelta,stream=false,jsonObject=false,reasoningEffort=''}={}){
+async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,temperature=.1,onRateLimit,onRetry,onDelta,onFinish,stream=false,jsonObject=false,reasoningEffort=''}={}){
   if(!config.baseUrl||!config.model)throw new Error('请先填写模型服务地址和模型名称。');
   const retryStatuses=new Set([408,429,500,502,503,504,520,521,522,523,524]);
   const backoffs=[1500,4000,8000];
@@ -522,13 +541,21 @@ async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,tempe
   let useJsonObject=Boolean(jsonObject)&&!disabled.responseFormat;
   let useReasoning=Boolean(reasoningEffort)&&!disabled.reasoningEffort;
   let useStream=Boolean(stream);
+  let currentMaxTokens=Number(disabled.maxTokensCap&&maxTokens>disabled.maxTokensCap?disabled.maxTokensCap:maxTokens)||4000;
   let compatRetries=0;
   for(let attempt=0;attempt<4;attempt++){
     signal?.throwIfAborted();
+    let idleTimer=null;
     try{
-      const abort=AbortSignal.any([signal||new AbortController().signal,AbortSignal.timeout(180000)]);
+      const timeoutCtrl=new AbortController();
+      const resetIdle=(ms=useStream?120000:180000)=>{
+        if(idleTimer)clearTimeout(idleTimer);
+        idleTimer=setTimeout(()=>timeoutCtrl.abort(Object.assign(new Error('模型响应超时'),{name:'TimeoutError'})),ms);
+      };
+      resetIdle(useStream?120000:180000);
+      const abort=signal?AbortSignal.any([signal,timeoutCtrl.signal]):timeoutCtrl.signal;
       const payload={
-        model:config.model,messages,temperature,max_tokens:maxTokens,
+        model:config.model,messages,temperature,max_tokens:currentMaxTokens,
         ...(useStream?{stream:true}:{}),
         ...(useJsonObject?{response_format:{type:'json_object'}}:{}),
         ...(useReasoning?{reasoning_effort:reasoningEffort}:{}),
@@ -537,10 +564,13 @@ async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,tempe
         headers:{'Content-Type':'application/json',...(config.apiKey?{Authorization:`Bearer ${config.apiKey}`}:{})},
         body:JSON.stringify(payload)});
       if(!response.ok){
-        if((response.status===400||response.status===422)&&(useJsonObject||useReasoning||useStream)&&compatRetries<3){
+        if((response.status===400||response.status===422)&&(useJsonObject||useReasoning||useStream||currentMaxTokens>8192)&&compatRetries<4){
           let detail='';try{detail=typeof response.text==='function'?await response.text():'';}catch{}
           const lower=String(detail).toLowerCase();
-          if(useStream&&/stream/.test(lower)){
+          if(/max_tokens|max_completion_tokens|token/.test(lower)&&currentMaxTokens>8192){
+            currentMaxTokens=currentMaxTokens>16384?16384:8192;
+            disabled.maxTokensCap=currentMaxTokens;unsupportedChatParams.set(paramKey,disabled);
+          }else if(useStream&&/stream/.test(lower)){
             useStream=false;
           }else if(useReasoning&&(!useJsonObject||/reasoning/.test(lower)||!/response_format|json_object/.test(lower))){
             disabled.reasoningEffort=true;unsupportedChatParams.set(paramKey,disabled);useReasoning=false;
@@ -548,6 +578,9 @@ async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,tempe
             disabled.responseFormat=true;unsupportedChatParams.set(paramKey,disabled);useJsonObject=false;
           }else if(useStream){
             useStream=false;
+          }else if(currentMaxTokens>8192){
+            currentMaxTokens=8192;
+            disabled.maxTokensCap=8192;unsupportedChatParams.set(paramKey,disabled);
           }
           compatRetries++;attempt--;continue;
         }
@@ -556,19 +589,28 @@ async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,tempe
         throw error;}
       const contentType=String(response.headers?.get?.('content-type')||'').toLowerCase();
       if(useStream&&response.body&&typeof response.body.getReader==='function'&&!contentType.includes('application/json')){
-        const streamed=await readChatStream(response,onDelta);
-        if(!streamed)throw new Error('模型流式返回为空，请重试或检查模型名称。');
-        return streamed;
+        resetIdle(90000);
+        const streamed=await readChatStream(response,onDelta,()=>resetIdle(90000));
+        if(!streamed.text)throw Object.assign(new Error('模型流式返回为空，请重试或检查模型名称。'),{retryable:true});
+        onFinish?.({finishReason:streamed.finishReason,sawDone:streamed.sawDone,reasoningChars:streamed.reasoningChars,totalChars:streamed.text.length});
+        return streamed.text;
       }
       let data;try{data=await response.json();}catch{throw new Error('模型服务没有返回 JSON，请检查是否填写了 API 地址。');}
+      const payloadError=apiErrorFromPayload(data);
+      if(payloadError)throw payloadError;
       const text=data.choices?.[0]?.message?.content;
-      if(typeof text!=='string')throw new Error('模型服务没有返回可读取的文本。');return text;
+      if(typeof text!=='string')throw new Error('模型服务没有返回可读取的文本。');
+      onFinish?.({finishReason:data.choices?.[0]?.finish_reason||'',sawDone:true,reasoningChars:0,totalChars:text.length});
+      return text;
     }catch(error){
       if(signal?.aborted)throw error;
-      const retryable=error.retryable||error.name==='TimeoutError'||error.name==='TypeError';
-      if(attempt>=3||!retryable)throw error;
+      const isTimeout=error.name==='TimeoutError'||error.name==='AbortError';
+      const retryable=error.retryable||isTimeout||error.name==='TypeError';
+      if(attempt>=3||!retryable)throw isTimeout?new Error('等待模型响应超时，请重试或切换其他模型。'):error;
       onRetry?.({attempt:attempt+1,maxAttempts:4,error});
       await require('node:timers/promises').setTimeout(error.retryMs||backoffs[attempt]||4000,undefined,{signal});
+    }finally{
+      if(idleTimer)clearTimeout(idleTimer);
     }
   }
 }

@@ -4,6 +4,76 @@
   border: 1px solid var(--border-default);
 }
 
+.recent-running-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(230, 169, 59, 0.2);
+  border: 1px solid rgba(230, 169, 59, 0.45);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.recent-title small.running {
+  color: #f6c453;
+  background: rgba(230, 169, 59, 0.16);
+  border-color: rgba(230, 169, 59, 0.45);
+}
+
+.recent-title small.done {
+  color: #5ee3a5;
+  background: rgba(74, 210, 149, 0.14);
+  border-color: rgba(74, 210, 149, 0.4);
+}
+
+.recent-task-line {
+  font-size: 11px;
+  color: var(--accent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.recent-task-line.is-error {
+  color: #ff8b8b;
+}
+
+.recent-progress-track {
+  display: block;
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.recent-progress-track > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.recent-cancel {
+  align-self: center;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  flex-shrink: 0;
+}
+
+.recent-cancel:hover {
+  border-color: rgba(255, 118, 118, 0.5);
+  color: #ff9c9c;
+}
+
 .recent-projects-button:hover:not(:disabled) {
   background: var(--bg-hover);
   border-color: var(--border-strong);

@@ -150,8 +150,17 @@ def draft(req):
     from PIL import Image
     project=req['project'];root=Path(req['folder']);root.mkdir(parents=True,exist_ok=True)
     stamp=time.strftime('%m%d_%H%M%S')
-    safe=''.join(c if c not in '<>:"/\\|?*' else '_' for c in project['name']).strip('. ')[:70] or '映序项目'
-    name=f'{safe}_映序_{stamp}_{uuid.uuid4().hex[:4]}'
+    custom=str(req.get('draftName') or '').strip()
+    if custom:
+        base=''.join(c if c not in '<>:"/\\|?*' else '_' for c in custom).strip('. ')[:80] or '映序项目'
+        name=base;idx=2
+        while (root/name).exists() and idx<100:
+            name=f'{base}_{idx}';idx+=1
+        if (root/name).exists():
+            name=f'{base}_{stamp}'
+    else:
+        safe=''.join(c if c not in '<>:"/\\|?*' else '_' for c in project['name']).strip('. ')[:70] or '映序项目'
+        name=f'{safe}_映序_{stamp}_{uuid.uuid4().hex[:4]}'
     dest=root/name
     fps=30;portrait=project['settings']['ratio']=='9:16';width,height=(1080,1920) if portrait else (1920,1080)
     script=jy.DraftFolder(str(root)).create_draft(name,width,height,fps)

@@ -18,7 +18,7 @@ const scriptWriter=require('./script-writer.cjs');
 const jianying=require('./jianying.cjs');
 
 protocol.registerSchemesAsPrivileged([{scheme:'yingxu-media',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true}}]);
-let win,exportController,toolController,toolStatus,dirty=false,closeApproved=false;
+let win,exportController,toolStatus,dirty=false,closeApproved=false;
 const modelSettings=()=>settingsStore(path.join(app.getPath('userData'),'model-settings.json'),safeStorage);
 const promptPresets=()=>promptStore(path.join(app.getPath('userData'),'prompt-presets.json'));
 let ttsInstance;
@@ -55,18 +55,119 @@ function ensureUpdater(){
   }
   return autoUpdater;
 }
-async function toolTask(label,fn){
-  if(toolController||exportController)throw new Error('已有任务正在运行，请等待完成或取消。');
-  toolController=new AbortController();
-  const onProgress=data=>{if(!win.isDestroyed())win.webContents.send('yingxu:tool-progress',{...data,label:data.label||label});};
-  try{return await fn({signal:toolController.signal,onProgress});}finally{toolController=null;}
+const runningTasks=new Map();
+const taskStates=new Map();
+const projectSnapshots=new Map();
+const projectWriteQueues=new Map();
+let gpuQueue=Promise.resolve();
+let gpuActive=false;
+async function runOnLocalGpu(onWait,fn){
+  if(gpuActive)onWait?.();
+  const prev=gpuQueue;
+  let release;
+  gpuQueue=new Promise(r=>{release=r;});
+  try{
+    await prev.catch(()=>{});
+    gpuActive=true;
+    return await fn();
+  }finally{
+    gpuActive=false;
+    release();
+  }
+}
+function snapshotTasksMap(){
+  const out={};
+  for(const [k,v] of taskStates.entries())out[k]={...v};
+  return out;
+}
+function publishTasksState(){
+  if(win&&!win.isDestroyed())win.webContents.send('yingxu:tasks-state',snapshotTasksMap());
+}
+async function writeProjectFileSerialized(projectObj,file){
+  const norm=path.normalize(file).toLowerCase();
+  const prev=projectWriteQueues.get(norm)||Promise.resolve();
+  const run=prev.then(()=>engine.saveProject(projectObj,file),()=>engine.saveProject(projectObj,file));
+  projectWriteQueues.set(norm,run.catch(()=>{}));
+  return run;
+}
+function mergeLiveSnapshot(p){
+  const snap=projectSnapshots.get(p.id);
+  if(!snap?.project)return p;
+  const s=snap.project;
+  return engine.validateProject({
+    ...p,
+    analysis:s.analysis||p.analysis,
+    voice:s.voice||p.voice,
+    script:s.script||p.script,
+    matches:s.matches||p.matches,
+    clips:s.clips?.length?s.clips:p.clips,
+    agentMessages:s.agentMessages?.length?s.agentMessages:p.agentMessages,
+    dialogueReport:s.dialogueReport||p.dialogueReport,
+    settings:s.settings||p.settings,
+  });
+}
+async function toolTask(label,fn,{projectId='',projectName='',projectPath=null}={}){
+  const key=String(projectId||'__global__');
+  if(runningTasks.has(key)){
+    throw new Error(projectId?'当前项目已有任务正在运行，请等待完成或取消；你可以新建或切换其他项目同步运行。':'已有工具任务正在运行，请等待完成或取消。');
+  }
+  const controller=new AbortController();
+  const entry={key,projectId:String(projectId||''),name:String(projectName||''),path:projectPath||taskStates.get(key)?.path||null,label,progress:0,running:true,error:false,updatedAt:Date.now(),completedAt:null,controller};
+  runningTasks.set(key,entry);
+  const pubState=()=>({key:entry.key,projectId:entry.projectId,name:entry.name,path:entry.path,label:entry.label,progress:entry.progress,running:entry.running,error:entry.error,updatedAt:entry.updatedAt,completedAt:entry.completedAt});
+  taskStates.set(key,pubState());
+  publishTasksState();
+  let lastPushAt=0;
+  const onProgress=data=>{
+    if(data.label)entry.label=data.label;
+    if(Number.isFinite(data.progress))entry.progress=data.progress;
+    entry.updatedAt=Date.now();
+    taskStates.set(key,pubState());
+    if(win&&!win.isDestroyed())win.webContents.send('yingxu:tool-progress',{...data,projectId:entry.projectId,label:entry.label});
+    const now=Date.now();
+    if(now-lastPushAt>=350||entry.progress>=0.99){lastPushAt=now;publishTasksState();}
+  };
+  const syncProject=async(projectObj,{emitPatch=true}={})=>{
+    const clean=engine.validateProject(projectObj);
+    if(clean.name)entry.name=clean.name;
+    const savedAtMs=Date.now();
+    projectSnapshots.set(clean.id,{project:clean,path:entry.path,updatedAt:savedAtMs});
+    if(entry.path){
+      await writeProjectFileSerialized(clean,entry.path).catch(()=>{});
+      await remember(entry.path,clean.name,clean.id).catch(()=>{});
+    }
+    if(emitPatch&&win&&!win.isDestroyed()){
+      win.webContents.send('yingxu:project-patch',await hydrate(clean));
+    }
+    return clean;
+  };
+  let taskFailed=false;
+  try{
+    return await fn({signal:controller.signal,onProgress,syncProject,bindPath:p=>{if(p){entry.path=p;taskStates.set(key,pubState());}}});
+  }catch(err){
+    taskFailed=true;
+    entry.error=true;
+    entry.label=err?.message||'任务执行失败';
+    throw err;
+  }finally{
+    runningTasks.delete(key);
+    entry.running=false;
+    entry.completedAt=Date.now();
+    entry.updatedAt=entry.completedAt;
+    if(!taskFailed){
+      if(controller.signal.aborted){entry.label='已取消操作';}
+      else{entry.label='任务完成';entry.progress=1;}
+    }
+    taskStates.set(key,pubState());
+    publishTasksState();
+  }
 }
 const mediaPaths=new Map();
 const cache=()=>path.join(app.getPath('userData'),'thumbnails');
 let recentStore;
 const recent=()=>recentStore??=recentProjects(app.getPath('userData'));
-const remember=async(file,name)=>{
-  await recent().remember(file,name);
+const remember=async(file,name,projectId='')=>{
+  await recent().remember(file,name,projectId);
   await fs.writeFile(path.join(app.getPath('userData'),'last-project.json'),JSON.stringify({path:file}));
 };
 function mediaUrl(file){const key=crypto.createHash('sha256').update(file).digest('hex');mediaPaths.set(key,file);return `yingxu-media://local/${key}`;}
@@ -97,7 +198,14 @@ async function hydrate(project,{signal}={}){
 }
 const calls={
   async setDirty(value){dirty=Boolean(value);return true;},
-  async cancelTool(){toolController?.abort();return true;},
+  async getTasksState(){return snapshotTasksMap();},
+  async cancelTool(projectId=''){
+    const pid=String(projectId||'');
+    if(pid&&runningTasks.has(pid)){runningTasks.get(pid).controller.abort();return true;}
+    if(!pid&&runningTasks.has('__global__')){runningTasks.get('__global__').controller.abort();return true;}
+    if(!pid&&runningTasks.size===1){for(const entry of runningTasks.values())entry.controller.abort();return true;}
+    return false;
+  },
   async toolsStatus(){
     const ffmpeg=tryFindFfmpeg();
     try{return toolStatus={...await automation.worker({action:'status',ffmpeg,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir()}),ffmpeg:Boolean(ffmpeg)};}
@@ -119,9 +227,12 @@ const calls={
     if(!['source','voice'].includes(kind))throw new Error('识别素材类型无效。');
     const p=engine.validateProject(project);
     return toolTask('正在识别',async task=>{
-      const analysis=await automation.transcribe(p[kind],analysisCache(),{...task,model:options.model||'small',device:options.device||'auto',modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir()});
+      const analysis=await runOnLocalGpu(
+        ()=>task.onProgress({progress:0.01,label:'等待其他项目完成本地识别…'}),
+        ()=>automation.transcribe(p[kind],analysisCache(),{...task,model:options.model||'small',device:options.device||'auto',modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir()})
+      );
       return analysis;
-    });
+    },{projectId:p.id,projectName:p.name});
   },
   async match(project){
     const p=engine.validateProject(project);
@@ -138,8 +249,11 @@ const calls={
         const fp=await automation.fingerprint(p[kind].path);
         const needAsr=!p.analysis?.[kind]||p.analysis[kind].fingerprint!==fp||p.analysis[kind].model!==(options.model||'small')||!p.analysis[kind].segments.some(s=>s.words?.length)||(kind==='source'&&p.analysis[kind].asrVersion!==automation.ASR_VERSION);
         if(needAsr){
-          const analysis=await automation.transcribe(p[kind],analysisCache(),{...task,model:options.model||'small',device:options.device||'auto',modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
-            onProgress:event=>task.onProgress({...event,progress:i*.1+(event.progress||0)*.1,label:`${kind==='source'?'原片':'配音'}识别：${event.label}`})});
+          const analysis=await runOnLocalGpu(
+            ()=>task.onProgress({progress:i*.1,label:`等待其他项目完成本地识别（${kind==='source'?'原片':'配音'}）…`}),
+            ()=>automation.transcribe(p[kind],analysisCache(),{...task,model:options.model||'small',device:options.device||'auto',modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
+              onProgress:event=>task.onProgress({...event,progress:i*.1+(event.progress||0)*.1,label:`${kind==='source'?'原片':'配音'}识别：${event.label}`})})
+          );
           p.analysis={...p.analysis,[kind]:analysis};
         }
       }
@@ -156,12 +270,15 @@ const calls={
       task.onProgress({progress:.92,label:'生成时间线和镜头缩略图'});
       result.project=await hydrate(result.project,{signal:task.signal});
       if(task.signal.aborted)throw new Error('已取消任务');
+      const existingPath=runningTasks.get(result.project.id)?.path;
       const recovery=path.join(app.getPath('userData'),'recovery');await fs.mkdir(recovery,{recursive:true});
-      result.recoveryPath=path.join(recovery,`自动匹配-${Date.now()}.yingxu`);
-      await engine.saveProject(result.project,result.recoveryPath);
-      await remember(result.recoveryPath,result.project.name);
+      result.recoveryPath=existingPath||path.join(recovery,`自动匹配-${Date.now()}.yingxu`);
+      task.bindPath(result.recoveryPath);
+      await writeProjectFileSerialized(result.project,result.recoveryPath);
+      await remember(result.recoveryPath,result.project.name,result.project.id);
+      await task.syncProject(result.project,{emitPatch:false});
       return result;
-    });
+    },{projectId:p.id,projectName:p.name});
   },
   async searchCandidates(project,text,duration){
     const p=engine.validateProject(project);if(!p.analysis?.source)throw new Error('请先识别原片对白。');
@@ -171,13 +288,13 @@ const calls={
     const p=engine.validateProject(project);if(!p.source)return [];
     return Promise.all((row?.candidates||[]).slice(0,4).map(async c=>{if(!Number.isFinite(c.start)||c.start<0||c.start>=p.source.duration)return null;return mediaUrl(await engine.poster(p.source,c.start,cache()));}));
   },
-  async reviewCandidates(project,row){const p=engine.validateProject(project);return toolTask('正在复核画面',async options=>automation.reviewCandidates(p,row,await modelSettings().privateSettings(),cache(),options));},
+  async reviewCandidates(project,row){const p=engine.validateProject(project);return toolTask('正在复核画面',async options=>automation.reviewCandidates(p,row,await modelSettings().privateSettings(),cache(),options),{projectId:p.id,projectName:p.name});},
   async applyMatches(project){const p=engine.validateProject(project);return hydrate(automation.buildTimeline(p,p.matches));},
   async restoreDialogue(project){
     const p=engine.validateProject(project);if(p.script)p.script=await engine.readScript(p.script.path);
     if(p.source&&p.analysis?.source?.asrVersion!==automation.ASR_VERSION){
       const model=p.analysis?.source?.model||'small';
-      p.analysis={...p.analysis,source:await toolTask('正在补全原片对白识别',task=>automation.transcribe(p.source,analysisCache(),{...task,model,device:'auto',modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir()}))};
+      p.analysis={...p.analysis,source:await toolTask('正在补全原片对白识别',task=>runOnLocalGpu(()=>task.onProgress({progress:0.01,label:'等待其他项目完成本地识别…'}),()=>automation.transcribe(p.source,analysisCache(),{...task,model,device:'auto',modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir()})),{projectId:p.id,projectName:p.name})};
     }
     const dialogue=require('./original-dialogue.cjs');
     let result=dialogue.restoreDialogue(p);
@@ -236,7 +353,10 @@ const calls={
     return hydrate(p);
   },
   async archiveToRecent(project,existingPath,unsavedScript=''){
-    const p=engine.validateProject(project);
+    let p=engine.validateProject(project);
+    if(runningTasks.has(p.id)||projectSnapshots.has(p.id)){
+      p=mergeLiveSnapshot(p);
+    }
     const cleanUnsaved=String(unsavedScript||'').trim();
     if(cleanUnsaved&&(!p.script||p.script.text!==cleanUnsaved)){
       await fs.mkdir(scriptsDir(),{recursive:true});
@@ -244,15 +364,18 @@ const calls={
       await fs.writeFile(outFile,cleanUnsaved,'utf8');
       p.script={path:outFile,name:p.script?.name||`${p.source?path.parse(p.source.name).name:'创作'}-文案.txt`,text:cleanUnsaved};
     }
-    if(!p.source&&!p.voice&&!p.script&&!p.clips.length)return {archived:false};
-    let target=existingPath;
+    if(!p.source&&!p.voice&&!p.script&&!p.clips.length&&!p.agentMessages?.length)return {archived:false};
+    let target=existingPath||runningTasks.get(p.id)?.path||taskStates.get(p.id)?.path||'';
     if(!target||typeof target!=='string'||!path.isAbsolute(target)||path.extname(target).toLowerCase()!=='.yingxu'){
       const recovery=path.join(app.getPath('userData'),'recovery');await fs.mkdir(recovery,{recursive:true});
       const safeName=String(p.name||'未命名项目').replace(/[<>:"/\\|?*]/g,'_').slice(0,60)||'未命名项目';
       target=path.join(recovery,`${safeName}-${Date.now()}.yingxu`);
     }
-    await engine.saveProject(p,target);
-    await remember(target,p.name);
+    if(runningTasks.has(p.id))runningTasks.get(p.id).path=target;
+    if(taskStates.has(p.id)){taskStates.get(p.id).path=target;publishTasksState();}
+    projectSnapshots.set(p.id,{project:p,path:target,updatedAt:Date.now()});
+    await writeProjectFileSerialized(p,target);
+    await remember(target,p.name,p.id);
     return {archived:true,path:target};
   },
   async exportScriptFile(text,suggestedName='解说文案.txt'){
@@ -271,15 +394,17 @@ const calls={
       if(!config.baseUrl||!config.model)throw new Error('请先在「模型配置」填写并保存模型服务地址与名称。');
       const chosen=String(modelName||'').trim();
       const writerConfig=chosen?await modelSettings().privateChatSettings(chosen):config;
-      const pushPatch=async()=>{if(win&&!win.isDestroyed())win.webContents.send('yingxu:project-patch',await hydrate(engine.validateProject(p)));};
       if(recognizeFirst){
         const fp=await automation.fingerprint(p.source.path);
         const needAsr=!p.analysis?.source||p.analysis.source.fingerprint!==fp||!p.analysis.source.segments?.some(s=>s.words?.length)||p.analysis.source.asrVersion!==automation.ASR_VERSION;
         if(needAsr){
-          const analysis=await automation.transcribe(p.source,analysisCache(),{...task,model,device,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
-            onProgress:ev=>task.onProgress({...ev,progress:(ev.progress||0)*0.22,label:`原片对白识别：${ev.label}`})});
+          const analysis=await runOnLocalGpu(
+            ()=>task.onProgress({progress:0.01,label:'等待其他项目完成本地语音识别…'}),
+            ()=>automation.transcribe(p.source,analysisCache(),{...task,model,device,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
+              onProgress:ev=>task.onProgress({...ev,progress:(ev.progress||0)*0.22,label:`原片对白识别：${ev.label}`})})
+          );
           p.analysis={...p.analysis,source:analysis};
-          await pushPatch();
+          await task.syncProject(p);
         }
       }
       const generated=await scriptWriter.generateScript({
@@ -298,8 +423,9 @@ const calls={
       const outFile=path.join(scriptsDir(),`创作文案-${Date.now()}.txt`);
       await fs.writeFile(outFile,generated.text,'utf8');
       p.script={path:outFile,name:`${path.parse(p.source.name).name}-创作文案.txt`,text:generated.text};
+      await task.syncProject(p,{emitPatch:false});
       return {text:generated.text,mode:generated.mode,project:await hydrate(p)};
-    });
+    },{projectId:p.id,projectName:p.name});
   },
   async indexAgentSource(project,{recognizeFirst=true,force=false,model='small',device='auto'}={}){
     let p=engine.validateProject(project);
@@ -307,17 +433,19 @@ const calls={
     return toolTask('正在为原片建立对话索引',async task=>{
       const config=await modelSettings().privateSettings();
       if(!config.baseUrl||!config.model)throw new Error('请先在「模型配置」填写并保存模型服务地址与名称。');
-      const pushPatch=async()=>{if(win&&!win.isDestroyed())win.webContents.send('yingxu:project-patch',await hydrate(engine.validateProject(p)));};
       let asrWeight=0;
       if(recognizeFirst){
         const fp=await automation.fingerprint(p.source.path);
         const needAsr=!p.analysis?.source||p.analysis.source.fingerprint!==fp||!p.analysis.source.segments?.some(s=>s.words?.length)||p.analysis.source.asrVersion!==automation.ASR_VERSION;
         if(needAsr){
           asrWeight=0.28;
-          const analysis=await automation.transcribe(p.source,analysisCache(),{...task,model,device,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
-            onProgress:ev=>task.onProgress({...ev,progress:(ev.progress||0)*asrWeight,label:`原片对白识别：${ev.label}`})});
+          const analysis=await runOnLocalGpu(
+            ()=>task.onProgress({progress:0.01,label:'等待其他项目完成本地语音识别…'}),
+            ()=>automation.transcribe(p.source,analysisCache(),{...task,model,device,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
+              onProgress:ev=>task.onProgress({...ev,progress:(ev.progress||0)*asrWeight,label:`原片对白识别：${ev.label}`})})
+          );
           p.analysis={...p.analysis,source:analysis};
-          await pushPatch();
+          await task.syncProject(p);
         }
       }
       const sourceIndex=await scriptWriter.indexSource({
@@ -331,8 +459,9 @@ const calls={
         onProgress:ev=>task.onProgress({...ev,progress:asrWeight+(ev.progress||0)*(1-asrWeight)}),
       });
       p.analysis={...p.analysis,sourceIndex};
+      await task.syncProject(p,{emitPatch:false});
       return {sourceIndex,project:await hydrate(p)};
-    });
+    },{projectId:p.id,projectName:p.name});
   },
   async chatAgentScript(project,{messages=[],prompt='',wordCount='',modelTarget='chat',modelName=''}={}){
     let p=engine.validateProject(project);
@@ -357,8 +486,9 @@ const calls={
         {id:engine.id(),role:'assistant',content:res.reply,createdAt:Date.now()},
       ];
       p.agentMessages=nextMessages;
-      return {reply:res.reply,project:await hydrate(p)};
-    });
+      await task.syncProject(p,{emitPatch:false});
+      return {reply:res.reply,truncated:Boolean(res.truncated),finishReason:res.finishReason||'',project:await hydrate(p)};
+    },{projectId:p.id,projectName:p.name});
   },
   async clearAgentChat(project){
     const p=engine.validateProject(project);
@@ -376,13 +506,17 @@ const calls={
         await fs.writeFile(scriptFile,text,'utf8');
         p.script={path:scriptFile,name:p.script?.name||'创作文案.txt',text};
       }
-      const out=await tts().synthesizeVoiceover({scriptText:text,presetId,speed,volume,inferMode,autoStart:true,signal:task.signal,onProgress:task.onProgress});
+      const out=await runOnLocalGpu(
+        ()=>task.onProgress({progress:0.01,label:'等待其他项目完成本地语音合成…'}),
+        ()=>tts().synthesizeVoiceover({scriptText:text,presetId,speed,volume,inferMode,autoStart:true,signal:task.signal,onProgress:task.onProgress})
+      );
       p.voice=await engine.probe(out.path);
       if(p.analysis)p.analysis.voice=null;
       delete p.matches;
       if(['source','mute'].includes(p.settings.audio))p.settings={...p.settings,audio:'story'};
+      await task.syncProject(p,{emitPatch:false});
       return {synthesized:out,project:await hydrate(p)};
-    });
+    },{projectId:p.id,projectName:p.name});
   },
   async oneClickAgentMatch(project,{scriptText,useExistingVoice=false,ttsOptions={},matchOptions={}}={}){
     let p=engine.validateProject(project);
@@ -395,25 +529,27 @@ const calls={
       await fs.writeFile(scriptFile,text,'utf8');
       p.script={path:scriptFile,name:p.script?.name||`${path.parse(p.source.name).name}-创作文案.txt`,text};
       const scriptKey=`${text.length}:${text.slice(0,40)}:${text.slice(-40)}`;
-      const pushPatch=async()=>{if(win&&!win.isDestroyed())win.webContents.send('yingxu:project-patch',await hydrate(engine.validateProject(p)));};
 
       let progressOffset=0;
       if(!useExistingVoice||!p.voice){
-        const synth=await tts().synthesizeVoiceover({
-          scriptText:text,
-          presetId:ttsOptions.presetId,
-          speed:ttsOptions.speed,
-          volume:ttsOptions.volume,
-          inferMode:ttsOptions.inferMode,
-          autoStart:true,
-          signal:task.signal,
-          onProgress:ev=>task.onProgress({...ev,progress:(ev.progress||0)*0.36,label:`克隆配音：${ev.label}`}),
-        });
+        const synth=await runOnLocalGpu(
+          ()=>task.onProgress({progress:0.01,label:'等待其他项目完成本地声音克隆…'}),
+          ()=>tts().synthesizeVoiceover({
+            scriptText:text,
+            presetId:ttsOptions.presetId,
+            speed:ttsOptions.speed,
+            volume:ttsOptions.volume,
+            inferMode:ttsOptions.inferMode,
+            autoStart:true,
+            signal:task.signal,
+            onProgress:ev=>task.onProgress({...ev,progress:(ev.progress||0)*0.36,label:`克隆配音：${ev.label}`}),
+          })
+        );
         p.voice={...(await engine.probe(synth.path)),scriptKey};
         if(p.analysis)p.analysis.voice=null;
         delete p.matches;
         if(['source','mute'].includes(p.settings.audio))p.settings={...p.settings,audio:'story'};
-        await pushPatch();
+        await task.syncProject(p);
         progressOffset=0.36;
       }
 
@@ -427,13 +563,16 @@ const calls={
         const fp=await automation.fingerprint(p[kind].path);
         const needAsr=!p.analysis?.[kind]||p.analysis[kind].fingerprint!==fp||p.analysis[kind].model!==asrModel||!p.analysis[kind].segments.some(s=>s.words?.length)||(kind==='source'&&p.analysis[kind].asrVersion!==automation.ASR_VERSION);
         if(needAsr){
-          const analysis=await automation.transcribe(p[kind],analysisCache(),{...task,model:asrModel,device:asrDevice,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
-            onProgress:ev=>task.onProgress({...ev,progress:progressOffset+i*0.08+(ev.progress||0)*0.08,label:`${kind==='source'?'原片':'配音'}识别：${ev.label}`})});
+          const analysis=await runOnLocalGpu(
+            ()=>task.onProgress({progress:progressOffset+i*0.08,label:`等待其他项目完成本地识别（${kind==='source'?'原片':'配音'}）…`}),
+            ()=>automation.transcribe(p[kind],analysisCache(),{...task,model:asrModel,device:asrDevice,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
+              onProgress:ev=>task.onProgress({...ev,progress:progressOffset+i*0.08+(ev.progress||0)*0.08,label:`${kind==='source'?'原片':'配音'}识别：${ev.label}`})})
+          );
           p.analysis={...p.analysis,[kind]:analysis};
           asrUpdated=true;
         }
       }
-      if(asrUpdated)await pushPatch();
+      if(asrUpdated)await task.syncProject(p);
 
       const result=await automation.autoTimeline(p,{
         ...task,
@@ -455,12 +594,15 @@ const calls={
       task.onProgress({progress:0.94,label:'生成时间线和镜头缩略图'});
       result.project=await hydrate(result.project,{signal:task.signal});
       if(task.signal.aborted)throw new Error('已取消任务');
+      const existingPath=runningTasks.get(result.project.id)?.path;
       const recovery=path.join(app.getPath('userData'),'recovery');await fs.mkdir(recovery,{recursive:true});
-      result.recoveryPath=path.join(recovery,`自动匹配-${Date.now()}.yingxu`);
-      await engine.saveProject(result.project,result.recoveryPath);
-      await remember(result.recoveryPath,result.project.name);
+      result.recoveryPath=existingPath||path.join(recovery,`自动匹配-${Date.now()}.yingxu`);
+      task.bindPath(result.recoveryPath);
+      await writeProjectFileSerialized(result.project,result.recoveryPath);
+      await remember(result.recoveryPath,result.project.name,result.project.id);
+      await task.syncProject(result.project,{emitPatch:false});
       return result;
-    });
+    },{projectId:p.id,projectName:p.name});
   },
   async registerDraft(folder){
     if(typeof folder!=='string'||!path.isAbsolute(folder))throw new Error('草稿路径无效。');
@@ -471,14 +613,15 @@ const calls={
     try{await automation.registerDraft(folder,path.join(path.dirname(folder),'root_meta_info.json'));}catch{}
     return {registered:true};
   },
-  async exportDraft(project){
+  async exportDraft(project,draftName=''){
     const p=engine.validateProject(project);if(!p.clips.length)throw new Error('请先添加画面片段。');
     if(['voice','story'].includes(p.settings.audio)&&!p.voice)throw new Error('请先导入配音。');
+    const cleanDraftName=String(draftName||'').trim();
     return toolTask('正在导出到剪映',options=>jianying.exportToJianying({
       localAppData:process.env.LOCALAPPDATA||path.join(app.getPath('home'),'AppData/Local'),
-      generate:folder=>automation.worker({action:'draft',project:p,folder,ffmpeg:engine.findTool('ffmpeg')},options),
+      generate:folder=>automation.worker({action:'draft',project:p,folder,draftName:cleanDraftName,ffmpeg:engine.findTool('ffmpeg')},options),
       register:automation.registerDraft,
-    }));
+    }),{projectId:p.id,projectName:p.name});
   },
   async finishClose(){dirty=false;closeApproved=true;win.close();return true;},
   async environment(){let available=true;try{engine.findTool('ffmpeg');engine.findTool('ffprobe');}catch{available=false;}return{ffmpeg:available,version:app.getVersion(),projectDir:app.getPath('documents')};},
@@ -494,16 +637,36 @@ const calls={
     const hydrated=await hydrate(p);hydrated.demo=true;return hydrated;
   },
   async newProject(){return engine.freshProject();},
-  async recentProjects(){return recent().list();},
-  async removeRecentProject(file){await recent().remove(file);return recent().list();},
+  async recentProjects(){
+    const items=await recent().list();
+    return items.map(item=>{
+      const normPath=path.normalize(item.path).toLowerCase();
+      let task=item.projectId?taskStates.get(item.projectId):null;
+      if(!task){
+        for(const t of taskStates.values()){
+          if(t.path&&path.normalize(t.path).toLowerCase()===normPath){task=t;break;}
+        }
+      }
+      return {...item,task:task||null};
+    });
+  },
+  async removeRecentProject(file){await recent().remove(file);return calls.recentProjects();},
   async clearRecentProjects(){await recent().clear();return [];},
   async openRecentProject(file){
-    if(toolController||exportController)throw new Error('请先等待当前任务完成，或取消任务。');
+    if(exportController)throw new Error('请先等待视频导出完成，或取消导出。');
     const item=(await recent().list()).find(item=>item.path===file);
     if(!item)throw new Error('该项目已从最近列表移除，请使用“打开项目”重新选择。');
     if(!item.available)throw new Error('项目文件已移动或删除，请使用“打开项目”选择新的位置。');
-    const project=await hydrate(await engine.loadProject(item.path));
-    await remember(item.path,project.name);return {project,path:item.path};
+    let rawProject=await engine.loadProject(item.path);
+    const snap=projectSnapshots.get(rawProject.id);
+    if(snap&&(runningTasks.has(rawProject.id)||snap.updatedAt>=(Date.parse(rawProject.savedAt||'')||0))){
+      rawProject=snap.project;
+    }
+    if(runningTasks.has(rawProject.id))runningTasks.get(rawProject.id).path=item.path;
+    if(taskStates.has(rawProject.id)){taskStates.get(rawProject.id).path=item.path;publishTasksState();}
+    const project=await hydrate(rawProject);
+    await remember(item.path,project.name,project.id);
+    return {project,path:item.path,task:taskStates.get(project.id)||null};
   },
   async importFolder(){const r=await dialog.showOpenDialog(win,{title:'选择原片、文案和配音所在的文件夹',properties:['openDirectory']});return r.canceled?null:hydrate(await engine.importFolder(r.filePaths[0]));},
   async importFile(kind,current,explicitPath){
@@ -528,9 +691,13 @@ const calls={
     const p=engine.validateProject(project);
     if(!file){const r=await dialog.showSaveDialog(win,{title:'保存映序项目',defaultPath:path.join(app.getPath('documents'),p.name.replace(/[<>:"/\\|?*]/g,'_')+'.yingxu'),filters:[{name:'映序项目',extensions:['yingxu']}]});if(r.canceled)return null;file=r.filePath;}
     if(!path.isAbsolute(file)||path.extname(file)!=='.yingxu')throw new Error('请选择 .yingxu 项目文件。');
-    const result=await engine.saveProject(p,file);await remember(file,p.name);dirty=false;return result;
+    const result=await writeProjectFileSerialized(p,file);
+    if(runningTasks.has(p.id))runningTasks.get(p.id).path=file;
+    if(taskStates.has(p.id)){taskStates.get(p.id).path=file;publishTasksState();}
+    projectSnapshots.set(p.id,{project:p,path:file,updatedAt:Date.now()});
+    await remember(file,p.name,p.id);dirty=false;return result;
   },
-  async open(){const r=await dialog.showOpenDialog(win,{title:'打开映序项目',properties:['openFile'],filters:[{name:'映序项目',extensions:['yingxu']}]});if(r.canceled)return null;const file=r.filePaths[0];const project=await hydrate(await engine.loadProject(file));await remember(file,project.name);return {project,path:file};},
+  async open(){const r=await dialog.showOpenDialog(win,{title:'打开映序项目',properties:['openFile'],filters:[{name:'映序项目',extensions:['yingxu']}]});if(r.canceled)return null;const file=r.filePaths[0];const project=await hydrate(await engine.loadProject(file));await remember(file,project.name,project.id);return {project,path:file,task:taskStates.get(project.id)||null};},
   async export(project){
     if(exportController||toolController)throw new Error('已有任务正在运行。');
     const p=engine.validateProject(project);
@@ -627,7 +794,7 @@ async function createWindow(){
   else await win.loadFile(path.join(__dirname,'../dist/index.html'));
   win.on('close',event=>{
     if(closeApproved)return;
-    if(toolController){const result=dialog.showMessageBoxSync(win,{type:'question',buttons:['继续任务','取消任务并退出'],defaultId:0,cancelId:0,message:'识别或导出任务正在运行，是否退出？'});if(result===0){event.preventDefault();return;}toolController.abort();}
+    if(runningTasks.size>0){const result=dialog.showMessageBoxSync(win,{type:'question',buttons:['继续任务','取消全部任务并退出'],defaultId:0,cancelId:0,message:`还有 ${runningTasks.size} 个项目或工具任务正在后台运行，是否退出？`});if(result===0){event.preventDefault();return;}for(const entry of runningTasks.values())entry.controller.abort();}
     if(exportController){const result=dialog.showMessageBoxSync(win,{type:'question',buttons:['继续导出','取消导出并退出'],defaultId:0,cancelId:0,message:'视频正在导出，是否退出？'});if(result===0){event.preventDefault();return;}exportController.abort();}
     if(dirty){
       event.preventDefault();

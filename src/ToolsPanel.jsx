@@ -8,9 +8,10 @@ export default function ToolsPanel({api,project,onChange,onPreview,onComplete,re
   const [transcriptKind,setTranscriptKind]=useState('source'),[query,setQuery]=useState(''),[rowIndex,setRowIndex]=useState(0),[posters,setPosters]=useState([]),[search,setSearch]=useState('');
   const [config,setConfig]=useState({baseUrl:'',model:'',hasKey:false,chatModels:[]}),[key,setKey]=useState(''),[showKey,setShowKey]=useState(false),[draft,setDraft]=useState(null);
   const [preview,setPreview]=useState(null),[sourcePreview,setSourcePreview]=useState(null);
-  const [useModel,setUseModel]=useState(false);
+  const [useModel,setUseModel]=useState(false),[draftName,setDraftName]=useState(project?.name||'');
   const rows=project?.matches||[],row=rows[rowIndex];
   const disabled=Boolean(job?.running);
+  useEffect(()=>{setDraftName(project?.name||'');},[project?.id,project?.name]);
   useEffect(()=>{let live=true;(async()=>{try{const s=await api('toolsStatus');if(live){setStatus(s);if(s.models?.length&&!s.models.includes('small'))setModel(s.models[0]);}const c=await api('getModelSettings');if(live){setConfig(c);setUseModel(Boolean(c.baseUrl&&c.model));}}catch(e){if(live)setStatus({models:[],error:e.message});}})();return()=>{live=false;};},[]);
   useEffect(()=>{let live=true;setPosters([]);if(row&&native)api('candidatePosters',project,row).then(images=>{if(live)setPosters(images);}).catch(()=>{});return()=>{live=false;};},[row?.id,row?.candidates,native]);
   useEffect(()=>{const matchId=project?.clips?.find(c=>c.id===replaceClipId)?.matchId;if(matchId){const index=rows.findIndex(r=>r.id===matchId);if(index>=0)setRowIndex(index);}},[replaceClipId]);
@@ -37,7 +38,7 @@ export default function ToolsPanel({api,project,onChange,onPreview,onComplete,re
   const review=()=>perform('正在用模型复核画面',async()=>{const result=await api('reviewCandidates',project,row);updateRow({review:result,...(result.index>=0?{selected:result.index,confirmed:false}:{})});notify(result.index<0?'模型未找到能支持解说的画面，请重新检索。':'画面复核完成，请预览后确认。');});
   const choose=(candidate,index)=>{const target=replaceClipId||project.clips.find(c=>c.matchId===row.id)?.id;if(target)onReplace(candidate,posters[index],target);else updateRow({selected:index,confirmed:true});};
   const saveConfig=()=>perform('正在保存模型设置',async()=>{const c=await api('saveModelSettings',{baseUrl:config.baseUrl,model:config.model,apiKey:key});setConfig(c);setKey('');notify('模型设置已保存，密钥保存在本机安全存储。');return c;});
-  const exportDraft=()=>perform('正在生成剪映草稿',async()=>{const result=await api('exportDraft',project);if(result){setDraft(result);notify(result.registered?'草稿已生成并加入剪映列表':'草稿已生成，请查看导入说明。');}return result;});
+  const exportDraft=()=>perform('正在生成剪映草稿',async()=>{const result=await api('exportDraft',project,draftName.trim());if(result){setDraft(result);notify(result.registered?`草稿「${result.name}」已生成并加入剪映列表`:'草稿已生成，请查看导入说明。');}return result;});
   const transcript=project?.analysis?.[transcriptKind];
   const transcriptRows=transcript?.segments.filter(s=>!query||s.text.includes(query))||[];
   return <div className="automation-workspace">
@@ -89,8 +90,9 @@ export default function ToolsPanel({api,project,onChange,onPreview,onComplete,re
     {tab==='draft'&&<>
       <div className="automation-heading"><div><h3 className="heading-with-tip">交给剪映精剪<InfoTip place="right" text="将当前时间线导出为独立草稿，继续调整每一个镜头。"/></h3></div><ArrowUpRight size={25}/></div>
       <div className="draft-overview"><div><strong>{project?.clips?.length||0}<small>个镜头</small></strong><span>直接引用完整原片，可调整入出点</span></div><div><strong>{time(project?.clips?.reduce((n,c)=>n+c.end-c.start,0)||0)}<small>总时长</small></strong><span>{project?.settings?.audio==='story'?'人物对白与解说分别分轨':project?.settings?.audio==='voice'?'独立配音轨道':project?.settings?.audio==='mute'?'静音画面':'保留原片声音'}</span></div></div>
-      <div className="draft-instructions"><h4>导出前</h4><ol><li>保存当前映序项目。</li><li>完全退出剪映，包括右下角托盘。</li><li>点击导出，自动保存到剪映设置中的草稿目录并加入列表，无需选择文件夹。</li></ol><p>成功后打开剪映，在草稿列表找到当前项目。保留底部黑条，不生成字幕或开头花字。原片和配音保持原路径，请勿移动。</p></div>
-      <button className="button primary draft-export-button" onClick={exportDraft} disabled={disabled||!project?.clips?.length||!status?.draft}><ArrowUpRight size={16}/>导出剪映草稿</button>
+      <div className="draft-instructions"><h4>导出前</h4><ol><li>保存当前映序项目。</li><li>完全退出剪映，包括右下角托盘。</li><li>确认下方草稿名称后点导出，自动保存到剪映目录并加入列表。</li></ol><p>成功后打开剪映，按此名称即可在草稿列表快速找到。保留底部黑条，不生成字幕或开头花字；原片和配音请勿移动。</p></div>
+      <label className="draft-name-field"><span>剪映草稿名称</span><input value={draftName} onChange={e=>setDraftName(e.target.value)} placeholder="输入在剪映中显示的名称" maxLength={80} disabled={disabled}/></label>
+      <button className="button primary draft-export-button" onClick={exportDraft} disabled={disabled||!project?.clips?.length||!status?.draft||!draftName.trim()}><ArrowUpRight size={16}/>导出剪映草稿</button>
       {status&&!status.draft&&<p className="field-note">草稿生成工具未就绪，请检查 Python 中是否已安装 pyJianYingDraft。</p>}
       {draft&&<div className="draft-result"><CheckCircle2 size={22}/><div><strong>{draft.registered?'已加入剪映草稿列表':'草稿文件已生成，尚未加入列表'}</strong><p>{draft.name}</p><small>{draft.registered?'草稿已登记到剪映。若剪映正在打开，请重新启动或刷新草稿页。':draft.registerMessage||'请完全退出剪映和系统托盘后，点击“加入剪映列表”。'}</small><p className="field-note">第三方草稿格式可能随剪映版本变化；已明确显示登记状态。</p><div><button className="text-button" onClick={()=>api('reveal',draft.path)}>查看草稿文件夹 <FolderOpen size={13}/></button>{!draft.registered&&<button className="text-button" disabled={disabled} onClick={()=>perform('正在加入剪映列表',async()=>{const result=await api('registerDraft',draft.path);setDraft(d=>({...d,...result}));notify('草稿已加入剪映列表，请重新打开或刷新草稿页。');})}>加入剪映列表 <ChevronRight size={13}/></button>}</div></div></div>}
     </>}

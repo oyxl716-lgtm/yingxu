@@ -296,6 +296,12 @@ test('scriptWriter builds reusable source index and runs multi-turn chat grounde
       assert.ok(sys.includes('[00:12] 你到底想干嘛？'));
       assert.ok(sys.includes('语气毒舌口语化'));
       assert.ok(sys.includes('原画：'));
+      const pureChatSys=buildChatSystemPrompt({source,analysis,sourceIndex:index1,latestUserMessage:'帮我检查文案错别字'});
+      assert.ok(pureChatSys.includes('无任何前置限制'));
+      assert.ok(pureChatSys.includes('两人当面争执对质'));
+      assert.ok(pureChatSys.includes('[00:12] 你到底想干嘛？'));
+      assert.ok(!pureChatSys.includes('最终输出格式硬性规范'));
+      assert.ok(!pureChatSys.includes('【篇幅'));
 
       const promptOverridesSetting=resolveEffectiveWordCount({userPrompt:'每集控制在1300字左右',wordCount:'1800-2500',latestUserMessage:'写第1集'});
       assert.equal(promptOverridesSetting.label,'1300');
@@ -310,6 +316,7 @@ test('scriptWriter builds reusable source index and runs multi-turn chat grounde
       assert.ok(!noConflictPrompt.includes('1800-2500 字'));
 
       let seenMessages=null;
+      const progressEvents=[];
       const chatRes=await chatWithIndex({
         source,
         analysis,
@@ -318,8 +325,12 @@ test('scriptWriter builds reusable source index and runs multi-turn chat grounde
         userPrompt:'每集控制在1300字左右，语气毒舌口语化',
         wordCount:'1800-2500',
         messages:[{role:'user',content:'按规范写第1集，1500字'}],
-        chatImpl:async(_cfg,msgs)=>{
+        onProgress:ev=>progressEvents.push(ev),
+        chatImpl:async(_cfg,msgs,opts)=>{
           seenMessages=msgs;
+          opts?.onDelta?.({reasoningChars:500,totalChars:0});
+          opts?.onDelta?.({reasoningChars:500,totalChars:120});
+          opts?.onFinish?.({finishReason:'stop',sawDone:true});
           return '```\n原画：\n\n甲：“你到底想干嘛？”\n\n他一句话直接把对方逼到墙角。\n```';
         },
       });
@@ -328,6 +339,21 @@ test('scriptWriter builds reusable source index and runs multi-turn chat grounde
       assert.ok(!seenMessages[0].content.includes('1800-2500'));
       assert.equal(seenMessages[1].role,'user');
       assert.ok(chatRes.reply.startsWith('原画：'));
+      assert.equal(chatRes.truncated,false);
+      assert.ok(progressEvents.some(e=>e.progress>0.4));
+      const cutRes=await chatWithIndex({
+        source,
+        analysis,
+        sourceIndex:index1,
+        config,
+        messages:[{role:'user',content:'写下去'}],
+        chatImpl:async(_cfg,_msgs,opts)=>{
+          opts?.onFinish?.({finishReason:'length',sawDone:true});
+          return '调整前（后句）：总理烧到三十';
+        },
+      });
+      assert.equal(cutRes.truncated,true);
+      assert.equal(cutRes.finishReason,'length');
 
       const p=engine.freshProject();
       p.source=source;

@@ -167,13 +167,16 @@ test('model request uses configured compatible endpoint, rejects errors and supp
   const sseChunks=[
     'data: {"choices":[{"delta":{"reasoning_content":"思考中"}}]}\n\n',
     'data: {"choices":[{"delta":{"content":"你好，"}}]}\n\n',
-    'data: {"choices":[{"delta":{"content":"世界"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"世界"},"finish_reason":"length"}]}\n\n',
     'data: [DONE]\n\n',
   ];
   const enc=new TextEncoder();
+  let finishInfo=null;
   const streamText=await automation.chat({baseUrl:'http://localhost:5557/v1',model:'gemini-4-neon',apiKey:'test'},[{role:'user',content:'hi'}],{
     stream:true,
+    maxTokens:32768,
     onDelta:d=>sseUpdates.push(d.totalChars),
+    onFinish:meta=>{finishInfo=meta;},
     fetchImpl:async()=>({
       ok:true,
       headers:{get:name=>name.toLowerCase()==='content-type'?'text/event-stream':''},
@@ -184,6 +187,28 @@ test('model request uses configured compatible endpoint, rejects errors and supp
   });
   assert.equal(streamText,'你好，世界');
   assert.deepEqual(sseUpdates,[0,3,5]);
+  assert.equal(finishInfo?.finishReason,'length');
+  assert.equal(finishInfo?.sawDone,true);
+  await assert.rejects(automation.chat({baseUrl:'http://localhost:5557/v1',model:'gemini-4-neon',apiKey:'test'},[{role:'user',content:'err'}],{
+    stream:true,
+    fetchImpl:async()=>({
+      ok:true,
+      headers:{get:()=>'text/event-stream'},
+      body:new ReadableStream({start(c){c.enqueue(enc.encode('data: {"error":{"message":"channel quota exceeded"}}\n\n'));c.close();}}),
+    }),
+  }),/channel quota exceeded/);
+  const capPayloads=[];
+  const cappedReply=await automation.chat({baseUrl:'http://localhost:5558/v1',model:'cap-model',apiKey:'test'},[{role:'user',content:'hi'}],{
+    maxTokens:32768,
+    fetchImpl:async(_u,opts)=>{
+      const body=JSON.parse(opts.body);
+      capPayloads.push(body.max_tokens);
+      if(body.max_tokens>16384)return {ok:false,status:400,text:async()=>'max_tokens exceeds 16384 limit'};
+      return {ok:true,json:async()=>({choices:[{message:{content:'ok'}}]})};
+    },
+  });
+  assert.equal(cappedReply,'ok');
+  assert.deepEqual(capPayloads,[32768,16384]);
   assert.equal(automation.modelsEndpoint('https://api.openlux.ai/v1/chat/completions'),'https://api.openlux.ai/v1/models');
   const fetchedModels=await automation.fetchModels({baseUrl:'https://api.openlux.ai/v1',apiKey:'sk'},{
     fetchImpl:async()=>({ok:true,json:async()=>({data:[{id:'gpt-6.2-sol'},{id:'gemini-4-neon'},{id:'gpt-6.2-sol'}]})}),
@@ -234,6 +259,10 @@ test('fractional sentence cuts use identical frame boundaries in MP4 and Jianyin
     const info=JSON.parse((await engine.run(engine.findTool('ffprobe'),['-v','error','-select_streams','v:0','-count_frames','-show_entries','stream=nb_read_frames,duration','-of','json',output])).toString());
     assert.equal(Number(info.streams[0].nb_read_frames),60);
     const result=await automation.worker({action:'draft',project:p,folder:root,ffmpeg:engine.findTool('ffmpeg')});
+    const customResult=await automation.worker({action:'draft',project:p,folder:root,draftName:'我的剧第10集',ffmpeg:engine.findTool('ffmpeg')});
+    assert.equal(customResult.name,'我的剧第10集');
+    const customDup=await automation.worker({action:'draft',project:p,folder:root,draftName:'我的剧第10集',ffmpeg:engine.findTool('ffmpeg')});
+    assert.equal(customDup.name,'我的剧第10集_2');
     const data=JSON.parse(await fs.readFile(path.join(result.path,'draft_content.json'),'utf8'));
     data.tracks.find(t=>t.name==='原片画面').segments.forEach((seg,i)=>{
       assert.equal(seg.target_timerange.start,Math.round(at*1e6/30));at+=lengths[i];

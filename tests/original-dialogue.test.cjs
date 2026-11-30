@@ -58,6 +58,20 @@ test('locateQuote handles paraphrased clauses and ASR typos, and AI fallback rec
   },{baseUrl:'https://example.com/v1',model:'test-model'});
   assert.equal(rejectedHallucination.inserted,0);
   assert.equal(rejectedHallucination.skipped,1);
+
+  const splitPause=fixture();
+  splitPause.source.duration=240;
+  splitPause.script={path:path.resolve('script.txt'),text:`${first}\n原画：\n吴海文：“中国空军没有俘虏。”\n${second}`};
+  splitPause.analysis.source.segments=[
+    {start:150.72,end:151.88,text:'中国空军'},
+    {start:153.40,end:154.52,text:'我们也有服务'},
+  ];
+  const splitRecovered=await restoreDialogueWithModel(splitPause,async()=>{
+    return JSON.stringify({matches:[{id:0,startSec:150.7,endSec:151.9}]});
+  },{baseUrl:'https://example.com/v1',model:'test-model'});
+  assert.equal(splitRecovered.inserted,1);
+  const origClip=splitRecovered.project.clips.find(c=>c.audioRole==='original');
+  assert.ok(origClip&&origClip.start<=150.72&&origClip.end>=154.52,'must extend across pause + misrecognized second half');
 });
 
 async function tonePower(file,at,duration=.3){

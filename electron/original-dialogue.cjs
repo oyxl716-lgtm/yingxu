@@ -204,8 +204,9 @@ function restoreDialogue(project, aiHits = null) {
       continue;
     }
 
-    const start = Math.max(0, Math.floor((hit.start - 0.08) * 30)) / 30;
-    const end = Math.min(Math.floor(project.source.duration * 30), Math.ceil((hit.end + 0.12) * 30)) / 30;
+    const completed = extendIncompletePrefixHit(part.text, hit, project.analysis.source.segments, project.source.duration);
+    const start = Math.max(0, Math.floor((completed.start - 0.08) * 30)) / 30;
+    const end = Math.min(Math.floor(project.source.duration * 30), Math.ceil((completed.end + 0.12) * 30)) / 30;
     if (end <= start) {
       unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text });
       continue;
@@ -353,11 +354,11 @@ async function locateUnmatchedWithModel(project, unmatchedItems, chatFn, config,
     signal?.throwIfAborted();
     const prompt = [
       '你是影视对白定位助手。下面给出若干在解说文案中标为“原画”的人物对白，以及原片语音识别（ASR）候选时间段记录（格式：开始秒-结束秒|识别文字）。',
-      '注意：ASR 可能存在同音错别字（如“来电”识别成“来殿”，“密使”识别成“密室”，“丢脸”识别成“纠联”，“岸英”识别成“安英/暗鹰/我还应”），文案中的原画台词也可能做过轻微压缩或改写。',
-      '重要要求：1）如果候选中有多处相似开头（如两处“密使来电”），必须核对整句及紧接的台词语义（例如是否提到“儿子/牺牲/出事”，以及是否与文案紧邻的下一句对白处于同一场戏），选出完整语义吻合的那一处；2）必须结合说话人（speaker）和前后解说（before/after）核对人物与事件，不能张冠李戴。',
+      '注意：ASR 常会在人物停顿处断句，且后半句可能被识别成同音/近音误词（例如原台词“中国空军没有俘虏”，前段为“150.7-151.9|中国空军”，停顿 1.5 秒后的下一段被误识成“153.4-154.5|我们也有服务”）；也有常见同音错别字（如“来电/来殿”、“密使/密室”、“丢脸/纠联”、“岸英/安英”）。',
+      '重要要求：1）如果候选中有多处相似开头，必须核对整句及紧接台词语义与上下文（speaker/before/after），选出完整吻合的一处；2）若一句话在停顿后才说完、且后半段 ASR 发生同音误识，startSec 与 endSec 必须覆盖到整句说完的最后一段结束时间，切忌只截前半句！',
       '请找出每条“原画”台词在原片 ASR 中对应的连续起止秒数（startSec, endSec）。如果候选中确实没有对应台词，请返回 startSec: null, endSec: null。',
       '严格只返回 JSON：{"matches":[{"id":0,"startSec":2433.8,"endSec":2440.2}]}，数量必须覆盖全部待查编号。',
-      `待查原画对白：${JSON.stringify(items.map((item, id) => ({ id, speaker: item.speaker, quote: item.text, before: item.contextBefore.slice(-80), after: item.contextAfter.slice(0, 80) })))}`,
+      `待查原画对白：${JSON.stringify(items.map((item, id) => ({ id, speaker: item.speaker, quote: item.text, before: (item.contextBefore || '').slice(-80), after: (item.contextAfter || '').slice(0, 80) })))}`,
       `原片 ASR 候选分段：\n${chunk.join('\n')}`
     ].join('\n');
 
@@ -413,6 +414,38 @@ async function restoreDialogueWithModel(project, chatFn, config, options = {}) {
   return restoreDialogue(project, aiHits);
 }
 
+function extendIncompletePrefixHit(quoteText, hit, segments, duration = Infinity) {
+  if (!hit || !Array.isArray(segments) || !segments.length) return hit;
+  const qNorm = normalize(quoteText);
+  if (qNorm.length < 6) return hit;
+  const matchedSegs = segments.filter(s => s.end > hit.start - 0.25 && s.start < hit.end + 0.25);
+  if (!matchedSegs.length) return hit;
+  const joined = normalize(matchedSegs.map(s => s.text).join(''));
+  if (joined.length < 3) return hit;
+  const res = lcsStats(joined, qNorm);
+  if (!res || !res.matchedIndices.length || res.len / joined.length < 0.65) return hit;
+
+  let remaining = qNorm.length - 1 - res.matchedIndices[res.matchedIndices.length - 1];
+  if (remaining < 3) return hit;
+
+  let curStart = hit.start;
+  let curEnd = Math.max(hit.end, matchedSegs[matchedSegs.length - 1].end);
+  const lastIdx = segments.indexOf(matchedSegs[matchedSegs.length - 1]);
+  if (lastIdx < 0) return hit;
+
+  for (let nextIdx = lastIdx + 1; nextIdx < segments.length && remaining >= 2; nextIdx++) {
+    const nextSeg = segments[nextIdx];
+    const gap = nextSeg.start - curEnd;
+    if (gap < -0.2 || gap > 2.4) break;
+    const nextNorm = normalize(nextSeg.text);
+    if (!nextNorm || nextNorm.length > remaining * 2 + 4) break;
+    if (nextSeg.end - curStart > 16) break;
+    curEnd = Math.min(duration, Math.max(curEnd, nextSeg.end));
+    remaining -= nextNorm.length;
+  }
+  return { ...hit, start: curStart, end: curEnd };
+}
+
 function collectReservedIntervals(project) {
   if (!project?.source?.hasAudio || !project?.analysis?.source?.segments?.length) return [];
   const chars = sourceTimedChars(project);
@@ -422,8 +455,9 @@ function collectReservedIntervals(project) {
   let cursor = 0;
   for (const part of parts) {
     if (part.kind !== 'original') continue;
-    const hit = locateQuote(part.text, chars, cursor);
-    if (!hit) continue;
+    const rawHit = locateQuote(part.text, chars, cursor);
+    if (!rawHit) continue;
+    const hit = extendIncompletePrefixHit(part.text, rawHit, project.analysis.source.segments, project.source.duration);
     cursor = hit.end;
     const start = Math.max(0, hit.start - 0.12);
     const end = Math.min(project.source.duration, hit.end + 0.12);
