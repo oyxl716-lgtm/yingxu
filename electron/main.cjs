@@ -16,11 +16,12 @@ const {promptStore}=require('./prompt-presets.cjs');
 const {ttsService}=require('./tts-service.cjs');
 const scriptWriter=require('./script-writer.cjs');
 const jianying=require('./jianying.cjs');
+const {projectSources,clipSource,samePath,resolveVirtualTime,virtualizeProject,demapVirtualResult,findSourceAnalysis,buildMergedTranscript}=require('./multi-source.cjs');
 
 protocol.registerSchemesAsPrivileged([{scheme:'yingxu-media',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true}}]);
 let win,exportController,toolStatus,dirty=false,closeApproved=false;
 const modelSettings=()=>settingsStore(path.join(app.getPath('userData'),'model-settings.json'),safeStorage);
-const promptPresets=()=>promptStore(path.join(app.getPath('userData'),'prompt-presets.json'));
+const promptPresets=()=>promptStore(path.join(app.getPath('userData'),'prompt-presets.json'),{defaultPresetsFile:path.join(__dirname,'default-prompt-presets.json')});
 let ttsInstance;
 const tts=()=>ttsInstance??=ttsService({userDataDir:app.getPath('userData'),ffmpegPath:()=>engine.findTool('ffmpeg'),engine});
 const scriptsDir=()=>path.join(app.getPath('userData'),'scripts');
@@ -96,6 +97,8 @@ function mergeLiveSnapshot(p){
   const s=snap.project;
   return engine.validateProject({
     ...p,
+    source:s.source||p.source,
+    sources:s.sources?.length?s.sources:p.sources,
     analysis:s.analysis||p.analysis,
     voice:s.voice||p.voice,
     script:s.script||p.script,
@@ -171,29 +174,104 @@ const remember=async(file,name,projectId='')=>{
   await fs.writeFile(path.join(app.getPath('userData'),'last-project.json'),JSON.stringify({path:file}));
 };
 function mediaUrl(file){const key=crypto.createHash('sha256').update(file).digest('hex');mediaPaths.set(key,file);return `yingxu-media://local/${key}`;}
+function normalizeSourceListForProject(p){
+  const list=projectSources(p);
+  p.sources=list;
+  p.source=list[0]||null;
+  return list;
+}
+async function ensureSourcesTranscribed(p,{model='small',device='auto',task,progressStart=0,progressSpan=0.22,syncAfter=true}={}){
+  const sources=normalizeSourceListForProject(p);
+  if(!sources.length)return false;
+  const existing=Array.isArray(p.analysis?.sources)?[...p.analysis.sources]:[];
+  if(!existing.length&&p.analysis?.source&&sources[0]){
+    existing.push({...p.analysis.source,path:sources[0].path});
+  }
+  const nextList=[];
+  let updated=false;
+  for(const [i,src] of sources.entries()){
+    const fp=await automation.fingerprint(src.path);
+    const cached=findSourceAnalysis({analysis:{sources:existing,source:i===0?p.analysis?.source:null}},src,i);
+    const needAsr=!cached||cached.fingerprint!==fp||cached.model!==model||!cached.segments?.some(s=>s.words?.length)||cached.asrVersion!==automation.ASR_VERSION;
+    if(needAsr){
+      const baseProg=progressStart+(i/sources.length)*progressSpan;
+      const itemSpan=progressSpan/sources.length;
+      const analysis=await runOnLocalGpu(
+        ()=>task.onProgress({progress:Math.max(0.01,baseProg),label:`等待其他项目完成本地识别（${sources.length>1?`${i+1}/${sources.length} `:''}${src.name}）…`}),
+        ()=>automation.transcribe(src,analysisCache(),{...task,model,device,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
+          onProgress:ev=>task.onProgress({...ev,progress:baseProg+(ev.progress||0)*itemSpan,label:`原片对白识别${sources.length>1?` ${i+1}/${sources.length}`:''}：${ev.label}`})})
+      );
+      nextList.push({...analysis,path:src.path});
+      updated=true;
+    }else{
+      nextList.push({...cached,path:src.path});
+    }
+  }
+  p.analysis={...p.analysis,sources:nextList};
+  if(sources.length>1){
+    let cursor=0;
+    const entries=sources.map((src,index)=>{const offset=Math.round(cursor*30)/30;cursor=offset+(Number(src.duration)||0);return {index,source:src,offset,end:cursor};});
+    p.analysis.source=buildMergedTranscript(p,entries);
+  }else if(nextList[0]){
+    p.analysis.source=nextList[0];
+  }
+  if(updated&&syncAfter&&task?.syncProject)await task.syncProject(p);
+  return updated;
+}
 async function hydrate(project,{signal}={}){
   const p=engine.validateProject(project);
-  if(p.source){
-    p.source=await engine.probe(p.source.path);
-    p.source.url=mediaUrl(p.source.path);
-    p.source.posterUrl=mediaUrl(await engine.poster(p.source,p.clips[0]?.start||0,cache(),signal));
-    await concurrent(p.clips,async(clip,_i,taskSignal)=>{clip.posterUrl=mediaUrl(await engine.poster(p.source,clip.start,cache(),taskSignal));},{signal});
+  const srcList=normalizeSourceListForProject(p);
+  if(srcList.length){
+    const probed=await concurrent(srcList,async(src,i,taskSignal)=>{
+      const info=await engine.probe(src.path);
+      info.url=mediaUrl(info.path);
+      const thumbAt=i===0&&(!p.clips[0]?.sourcePath||samePath(p.clips[0].sourcePath,info.path))?(p.clips[0]?.start||0):0;
+      info.posterUrl=mediaUrl(await engine.poster(info,thumbAt,cache(),taskSignal));
+      return info;
+    },{signal,state:{limit:4},maxWorkers:4});
+    p.sources=probed;
+    p.source=probed[0];
+    await concurrent(p.clips,async(clip,_i,taskSignal)=>{
+      const clipSrc=clipSource(p,clip);
+      clip.posterUrl=mediaUrl(await engine.poster(clipSrc,clip.start,cache(),taskSignal));
+    },{signal});
   }
   if(p.voice){p.voice=await engine.probe(p.voice.path);p.voice.url=mediaUrl(p.voice.path);p.voice.peaks=await engine.waveform(p.voice.path);}
   if(p.script) p.script=await engine.readScript(p.script.path);
-  for(const kind of ['source','voice'])if(p[kind]){
-    const fp=await automation.fingerprint(p[kind].path);
-    const model=p.analysis?.[kind]?.model||'small';
-    for(const file of [`asr-v${automation.ASR_VERSION}-${fp}-${model}.json`,`asr-${fp}-${model}.json`]){
-      try{const cached=JSON.parse(await fs.readFile(path.join(analysisCache(),file),'utf8'));
-        if(cached.fingerprint===fp&&cached.segments?.some(s=>s.words?.length)){
-          if(!p.analysis?.[kind]||cached.asrVersion===automation.ASR_VERSION){p.analysis={...p.analysis,[kind]:automation.cleanTranscript(cached,p[kind])};}
-          break;
-        }
-      }catch{}
+  if(p.sources.length){
+    const loadedSources=[];
+    let changed=false;
+    for(const [i,src] of p.sources.entries()){
+      const fp=await automation.fingerprint(src.path);
+      let entry=findSourceAnalysis(p,src,i);
+      if(entry&&entry.fingerprint!==fp){entry=null;changed=true;}
+      const model=entry?.model||'small';
+      for(const file of [`asr-v${automation.ASR_VERSION}-${fp}-${model}.json`,`asr-${fp}-${model}.json`]){
+        try{const cached=JSON.parse(await fs.readFile(path.join(analysisCache(),file),'utf8'));
+          if(cached.fingerprint===fp&&cached.segments?.some(s=>s.words?.length)){
+            if(!entry||cached.asrVersion===automation.ASR_VERSION){entry={...automation.cleanTranscript(cached,src),path:src.path};}
+            break;
+          }
+        }catch{}
+      }
+      if(entry)loadedSources.push({...entry,path:src.path});
+    }
+    if(changed)delete p.matches;
+    if(loadedSources.length===p.sources.length&&loadedSources.length){
+      p.analysis={...p.analysis,sources:loadedSources};
+      if(p.sources.length>1){
+        let cursor=0;
+        const entries=p.sources.map((src,index)=>{const offset=Math.round(cursor*30)/30;cursor=offset+(Number(src.duration)||0);return {index,source:src,offset,end:cursor};});
+        p.analysis.source=buildMergedTranscript(p,entries);
+      }else{
+        p.analysis.source=loadedSources[0];
+      }
+    }else if(p.analysis?.source&&p.sources.length===1){
+      const fp=await automation.fingerprint(p.source.path);
+      if(p.analysis.source.fingerprint!==fp){p.analysis.source=null;delete p.matches;}
     }
   }
-  if(p.analysis)for(const kind of ['source','voice'])if(p.analysis[kind]&&p[kind]&&p.analysis[kind].fingerprint!==await automation.fingerprint(p[kind].path)){p.analysis[kind]=null;delete p.matches;}
+  if(p.analysis?.voice&&p.voice&&p.analysis.voice.fingerprint!==await automation.fingerprint(p.voice.path)){p.analysis.voice=null;delete p.matches;}
   return p;
 }
 const calls={
@@ -227,6 +305,10 @@ const calls={
     if(!['source','voice'].includes(kind))throw new Error('识别素材类型无效。');
     const p=engine.validateProject(project);
     return toolTask('正在识别',async task=>{
+      if(kind==='source'){
+        await ensureSourcesTranscribed(p,{model:options.model||'small',device:options.device||'auto',task,progressStart:0,progressSpan:1,syncAfter:false});
+        return p.analysis?.source?{...p.analysis.source,sources:p.analysis.sources}:null;
+      }
       const analysis=await runOnLocalGpu(
         ()=>task.onProgress({progress:0.01,label:'等待其他项目完成本地识别…'}),
         ()=>automation.transcribe(p[kind],analysisCache(),{...task,model:options.model||'small',device:options.device||'auto',modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir()})
@@ -236,8 +318,21 @@ const calls={
   },
   async match(project){
     const p=engine.validateProject(project);
-    for(const kind of ['source','voice'])if(!p.analysis?.[kind]||p.analysis[kind].fingerprint!==await automation.fingerprint(p[kind].path))throw new Error('素材已变化，请重新识别原片和配音。');
-    return automation.matchProject(p);
+    if(!p.analysis?.voice||p.analysis.voice.fingerprint!==await automation.fingerprint(p.voice.path))throw new Error('配音已变化，请重新识别配音。');
+    for(const [i,src] of projectSources(p).entries()){
+      const a=findSourceAnalysis(p,src,i);
+      if(!a||a.fingerprint!==await automation.fingerprint(src.path))throw new Error('原片素材已变化，请重新识别原片和配音。');
+    }
+    const {virtualProject,isMulti}=virtualizeProject(p);
+    const rows=automation.matchProject(virtualProject);
+    if(!isMulti)return rows;
+    return rows.map(r=>({
+      ...r,
+      candidates:r.candidates.map(c=>{
+        const hit=resolveVirtualTime(virtualProject.source,c.start);
+        return {...c,sourcePath:hit.source.path,sourceName:hit.source.name,sourceIndex:hit.index,start:hit.localTime,end:Math.min(hit.source.duration,hit.localTime+(c.end-c.start))};
+      }),
+    }));
   },
   async autoMatch(project,options={}){
     let p=engine.validateProject(project);
@@ -245,28 +340,42 @@ const calls={
     return toolTask('自动匹配画面',async task=>{
       const config=options.useModel?await modelSettings().privateSettings():null;
       if(options.useModel&&(!config.baseUrl||!config.model))throw new Error('请先保存模型配置，或关闭 AI 看图匹配。');
-      for(const [i,kind] of ['source','voice'].entries()){
-        const fp=await automation.fingerprint(p[kind].path);
-        const needAsr=!p.analysis?.[kind]||p.analysis[kind].fingerprint!==fp||p.analysis[kind].model!==(options.model||'small')||!p.analysis[kind].segments.some(s=>s.words?.length)||(kind==='source'&&p.analysis[kind].asrVersion!==automation.ASR_VERSION);
-        if(needAsr){
-          const analysis=await runOnLocalGpu(
-            ()=>task.onProgress({progress:i*.1,label:`等待其他项目完成本地识别（${kind==='source'?'原片':'配音'}）…`}),
-            ()=>automation.transcribe(p[kind],analysisCache(),{...task,model:options.model||'small',device:options.device||'auto',modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
-              onProgress:event=>task.onProgress({...event,progress:i*.1+(event.progress||0)*.1,label:`${kind==='source'?'原片':'配音'}识别：${event.label}`})})
-          );
-          p.analysis={...p.analysis,[kind]:analysis};
-        }
+      await ensureSourcesTranscribed(p,{model:options.model||'small',device:options.device||'auto',task,progressStart:0,progressSpan:0.10,syncAfter:false});
+      const voiceFp=await automation.fingerprint(p.voice.path);
+      const needVoice=!p.analysis?.voice||p.analysis.voice.fingerprint!==voiceFp||p.analysis.voice.model!==(options.model||'small')||!p.analysis.voice.segments.some(s=>s.words?.length);
+      if(needVoice){
+        const analysis=await runOnLocalGpu(
+          ()=>task.onProgress({progress:0.10,label:'等待其他项目完成本地识别（配音）…'}),
+          ()=>automation.transcribe(p.voice,analysisCache(),{...task,model:options.model||'small',device:options.device||'auto',modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
+            onProgress:event=>task.onProgress({...event,progress:0.10+(event.progress||0)*.10,label:`配音识别：${event.label}`})})
+        );
+        p.analysis={...p.analysis,voice:analysis};
       }
-      const result=await automation.autoTimeline(p,{...task,
-        arrange:config?rows=>eventPlanner.planRows(p,rows,config,analysisCache(),{...task,concurrency:4}):null});
-      if(config&&result.originalDialogue?.skipped>0){
+      const {virtualProject,isMulti}=virtualizeProject(p);
+      let aiDialogueHits=null;
+      if(config&&virtualProject.source?.hasAudio&&virtualProject.analysis?.source?.segments?.length){
+        try{
+          task.onProgress({progress:.18,label:'正在定位原画对白时间锚点'});
+          aiDialogueHits=await require('./original-dialogue.cjs').resolveOriginalMap(virtualProject,automation.chat,config,{signal:task.signal});
+        }catch(error){if(task.signal.aborted)throw error;}
+      }
+      const result=await automation.autoTimeline(virtualProject,{...task,
+        arrange:config?rows=>eventPlanner.planRows(virtualProject,rows,config,analysisCache(),{...task,concurrency:4,aiDialogueHits}):null});
+      if(aiDialogueHits?.size&&result.originalDialogue?.skipped>0){
+        try{
+          const recovered=require('./original-dialogue.cjs').restoreDialogue(result.project,aiDialogueHits);
+          result.project=recovered.project;
+          result.originalDialogue={inserted:recovered.inserted,skipped:recovered.skipped};
+        }catch{}
+      }else if(config&&result.originalDialogue?.skipped>0){
         try{
           task.onProgress({progress:.89,label:'正在用模型补检未命中的原画对白'});
           const recovered=await require('./original-dialogue.cjs').restoreDialogueWithModel(result.project,automation.chat,config,{signal:task.signal});
-          result.project=engine.validateProject(recovered.project);
+          result.project=recovered.project;
           result.originalDialogue={inserted:recovered.inserted,skipped:recovered.skipped};
         }catch(error){if(task.signal.aborted)throw error;}
       }
+      result.project=engine.validateProject(isMulti?demapVirtualResult(p,result.project):result.project);
       task.onProgress({progress:.92,label:'生成时间线和镜头缩略图'});
       result.project=await hydrate(result.project,{signal:task.signal});
       if(task.signal.aborted)throw new Error('已取消任务');
@@ -282,30 +391,43 @@ const calls={
   },
   async searchCandidates(project,text,duration){
     const p=engine.validateProject(project);if(!p.analysis?.source)throw new Error('请先识别原片对白。');
-    return automation.rank(String(text).slice(0,3000),p.analysis.source.segments,p.source.duration,Math.max(1,Math.min(30,Number(duration)||6)));
+    const {virtualProject,isMulti}=virtualizeProject(p);
+    const ranked=automation.rank(String(text).slice(0,3000),virtualProject.analysis.source.segments,virtualProject.source.duration,Math.max(1,Math.min(30,Number(duration)||6)));
+    if(!isMulti)return ranked;
+    return ranked.map(c=>{
+      const hit=resolveVirtualTime(virtualProject.source,c.start);
+      return {...c,sourcePath:hit.source.path,sourceName:hit.source.name,sourceIndex:hit.index,start:hit.localTime,end:Math.min(hit.source.duration,hit.localTime+(c.end-c.start))};
+    });
   },
   async candidatePosters(project,row){
     const p=engine.validateProject(project);if(!p.source)return [];
-    return Promise.all((row?.candidates||[]).slice(0,4).map(async c=>{if(!Number.isFinite(c.start)||c.start<0||c.start>=p.source.duration)return null;return mediaUrl(await engine.poster(p.source,c.start,cache()));}));
+    return Promise.all((row?.candidates||[]).slice(0,4).map(async c=>{
+      const cSrc=clipSource(p,c);
+      if(!cSrc||!Number.isFinite(c.start)||c.start<0||c.start>=cSrc.duration)return null;
+      return mediaUrl(await engine.poster(cSrc,c.start,cache()));
+    }));
   },
   async reviewCandidates(project,row){const p=engine.validateProject(project);return toolTask('正在复核画面',async options=>automation.reviewCandidates(p,row,await modelSettings().privateSettings(),cache(),options),{projectId:p.id,projectName:p.name});},
   async applyMatches(project){const p=engine.validateProject(project);return hydrate(automation.buildTimeline(p,p.matches));},
   async restoreDialogue(project){
     const p=engine.validateProject(project);if(p.script)p.script=await engine.readScript(p.script.path);
-    if(p.source&&p.analysis?.source?.asrVersion!==automation.ASR_VERSION){
+    const needSrcAsr=projectSources(p).some((src,i)=>{const a=findSourceAnalysis(p,src,i);return !a||a.asrVersion!==automation.ASR_VERSION;});
+    if(p.source&&needSrcAsr){
       const model=p.analysis?.source?.model||'small';
-      p.analysis={...p.analysis,source:await toolTask('正在补全原片对白识别',task=>runOnLocalGpu(()=>task.onProgress({progress:0.01,label:'等待其他项目完成本地识别…'}),()=>automation.transcribe(p.source,analysisCache(),{...task,model,device:'auto',modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir()})),{projectId:p.id,projectName:p.name})};
+      await toolTask('正在补全原片对白识别',task=>ensureSourcesTranscribed(p,{model,device:'auto',task,progressStart:0,progressSpan:1,syncAfter:false}),{projectId:p.id,projectName:p.name});
     }
     const dialogue=require('./original-dialogue.cjs');
-    let result=dialogue.restoreDialogue(p);
+    const {virtualProject,isMulti}=virtualizeProject(p);
+    let result=dialogue.restoreDialogue(virtualProject);
     const usedAi=p.matches?.some(m=>m.review||m.candidates?.some(c=>c.method==='semantic'));
     if(result.skipped>0&&usedAi){
       try{
         const config=await modelSettings().privateSettings();
-        if(config?.baseUrl&&config?.model)result=await dialogue.restoreDialogueWithModel(p,automation.chat,config);
+        if(config?.baseUrl&&config?.model)result=await dialogue.restoreDialogueWithModel(virtualProject,automation.chat,config);
       }catch{}
     }
-    return {...result,project:await hydrate(engine.validateProject(result.project))};
+    const finalProject=isMulti?demapVirtualResult(p,result.project):result.project;
+    return {...result,project:await hydrate(engine.validateProject(finalProject))};
   },
   async getPromptPresets(){return promptPresets().list();},
   async savePromptPreset(input){return promptPresets().save(input);},
@@ -388,28 +510,21 @@ const calls={
   },
   async generateAgentScript(project,{prompt,wordCount='',recognizeFirst=true,model='small',device='auto',modelName=''}={}){
     let p=engine.validateProject(project);
-    if(!p.source)throw new Error('请先在左侧「灵感」页面上传或导入原片。');
+    const sources=normalizeSourceListForProject(p);
+    if(!sources.length)throw new Error('请先在左侧「灵感」页面上传或导入原片。');
     return toolTask('正在看片创作文案',async task=>{
       const config=await modelSettings().privateSettings();
       if(!config.baseUrl||!config.model)throw new Error('请先在「模型配置」填写并保存模型服务地址与名称。');
       const chosen=String(modelName||'').trim();
       const writerConfig=chosen?await modelSettings().privateChatSettings(chosen):config;
       if(recognizeFirst){
-        const fp=await automation.fingerprint(p.source.path);
-        const needAsr=!p.analysis?.source||p.analysis.source.fingerprint!==fp||!p.analysis.source.segments?.some(s=>s.words?.length)||p.analysis.source.asrVersion!==automation.ASR_VERSION;
-        if(needAsr){
-          const analysis=await runOnLocalGpu(
-            ()=>task.onProgress({progress:0.01,label:'等待其他项目完成本地语音识别…'}),
-            ()=>automation.transcribe(p.source,analysisCache(),{...task,model,device,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
-              onProgress:ev=>task.onProgress({...ev,progress:(ev.progress||0)*0.22,label:`原片对白识别：${ev.label}`})})
-          );
-          p.analysis={...p.analysis,source:analysis};
-          await task.syncProject(p);
-        }
+        await ensureSourcesTranscribed(p,{model,device,task,progressStart:0,progressSpan:0.22,syncAfter:true});
       }
       const generated=await scriptWriter.generateScript({
         source:p.source,
+        sources,
         analysis:p.analysis?.source,
+        analysesByPath:p.analysis?.sources,
         config,
         writerConfig,
         userPrompt:prompt,
@@ -429,28 +544,22 @@ const calls={
   },
   async indexAgentSource(project,{recognizeFirst=true,force=false,model='small',device='auto'}={}){
     let p=engine.validateProject(project);
-    if(!p.source)throw new Error('请先上传或导入原片。');
-    return toolTask('正在为原片建立对话索引',async task=>{
+    const sources=normalizeSourceListForProject(p);
+    if(!sources.length)throw new Error('请先上传或导入原片。');
+    return toolTask(sources.length>1?`正在为 ${sources.length} 个原片建立对话索引`:'正在为原片建立对话索引',async task=>{
       const config=await modelSettings().privateSettings();
       if(!config.baseUrl||!config.model)throw new Error('请先在「模型配置」填写并保存模型服务地址与名称。');
       let asrWeight=0;
       if(recognizeFirst){
-        const fp=await automation.fingerprint(p.source.path);
-        const needAsr=!p.analysis?.source||p.analysis.source.fingerprint!==fp||!p.analysis.source.segments?.some(s=>s.words?.length)||p.analysis.source.asrVersion!==automation.ASR_VERSION;
-        if(needAsr){
-          asrWeight=0.28;
-          const analysis=await runOnLocalGpu(
-            ()=>task.onProgress({progress:0.01,label:'等待其他项目完成本地语音识别…'}),
-            ()=>automation.transcribe(p.source,analysisCache(),{...task,model,device,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
-              onProgress:ev=>task.onProgress({...ev,progress:(ev.progress||0)*asrWeight,label:`原片对白识别：${ev.label}`})})
-          );
-          p.analysis={...p.analysis,source:analysis};
-          await task.syncProject(p);
-        }
+        const needAny=sources.some((src,i)=>{const a=findSourceAnalysis(p,src,i);return !a||!a.segments?.some(s=>s.words?.length)||a.asrVersion!==automation.ASR_VERSION;});
+        if(needAny)asrWeight=0.28;
+        await ensureSourcesTranscribed(p,{model,device,task,progressStart:0,progressSpan:asrWeight||0.28,syncAfter:true});
       }
-      const sourceIndex=await scriptWriter.indexSource({
+      const sourceIndex=await scriptWriter.indexSources({
         source:p.source,
+        sources,
         analysis:p.analysis?.source,
+        analysesByPath:p.analysis?.sources,
         config,
         cacheDir:analysisCache(),
         ffmpeg:engine.findTool('ffmpeg'),
@@ -465,14 +574,17 @@ const calls={
   },
   async chatAgentScript(project,{messages=[],prompt='',wordCount='',modelTarget='chat',modelName=''}={}){
     let p=engine.validateProject(project);
-    if(!p.source)throw new Error('请先上传或导入原片。');
+    const sources=normalizeSourceListForProject(p);
+    if(!sources.length)throw new Error('请先上传或导入原片。');
     return toolTask('AI 正在基于原片索引回复',async task=>{
       const chosen=String(modelName||'').trim();
       const config=chosen?await modelSettings().privateChatSettings(chosen):(modelTarget==='main'?await modelSettings().privateSettings():await modelSettings().privateChatSettings());
       if(!config.baseUrl||!config.model)throw new Error('请先在「模型配置」填写并保存模型服务地址与名称。');
       const res=await scriptWriter.chatWithIndex({
         source:p.source,
+        sources,
         analysis:p.analysis?.source,
+        analysesByPath:p.analysis?.sources,
         sourceIndex:p.analysis?.sourceIndex,
         config,
         userPrompt:prompt,
@@ -558,39 +670,52 @@ const calls={
       const asrModel=matchOptions.model||'small';
       const asrDevice=matchOptions.device||'auto';
 
-      let asrUpdated=false;
-      for(const [i,kind] of ['source','voice'].entries()){
-        const fp=await automation.fingerprint(p[kind].path);
-        const needAsr=!p.analysis?.[kind]||p.analysis[kind].fingerprint!==fp||p.analysis[kind].model!==asrModel||!p.analysis[kind].segments.some(s=>s.words?.length)||(kind==='source'&&p.analysis[kind].asrVersion!==automation.ASR_VERSION);
-        if(needAsr){
-          const analysis=await runOnLocalGpu(
-            ()=>task.onProgress({progress:progressOffset+i*0.08,label:`等待其他项目完成本地识别（${kind==='source'?'原片':'配音'}）…`}),
-            ()=>automation.transcribe(p[kind],analysisCache(),{...task,model:asrModel,device:asrDevice,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
-              onProgress:ev=>task.onProgress({...ev,progress:progressOffset+i*0.08+(ev.progress||0)*0.08,label:`${kind==='source'?'原片':'配音'}识别：${ev.label}`})})
-          );
-          p.analysis={...p.analysis,[kind]:analysis};
-          asrUpdated=true;
-        }
+      await ensureSourcesTranscribed(p,{model:asrModel,device:asrDevice,task,progressStart:progressOffset,progressSpan:0.10,syncAfter:true});
+      const voiceFp=await automation.fingerprint(p.voice.path);
+      const needVoice=!p.analysis?.voice||p.analysis.voice.fingerprint!==voiceFp||p.analysis.voice.model!==asrModel||!p.analysis.voice.segments.some(s=>s.words?.length);
+      if(needVoice){
+        const analysis=await runOnLocalGpu(
+          ()=>task.onProgress({progress:progressOffset+0.08,label:'等待其他项目完成本地识别（配音）…'}),
+          ()=>automation.transcribe(p.voice,analysisCache(),{...task,model:asrModel,device:asrDevice,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),
+            onProgress:ev=>task.onProgress({...ev,progress:progressOffset+0.08+(ev.progress||0)*0.08,label:`配音识别：${ev.label}`})})
+        );
+        p.analysis={...p.analysis,voice:analysis};
+        await task.syncProject(p);
       }
-      if(asrUpdated)await task.syncProject(p);
 
-      const result=await automation.autoTimeline(p,{
+      const {virtualProject,isMulti}=virtualizeProject(p);
+      let aiDialogueHits=null;
+      if(activeConfig&&virtualProject.source?.hasAudio&&virtualProject.analysis?.source?.segments?.length){
+        try{
+          task.onProgress({progress:0.50,label:'正在定位原画对白时间锚点'});
+          aiDialogueHits=await require('./original-dialogue.cjs').resolveOriginalMap(virtualProject,automation.chat,activeConfig,{signal:task.signal});
+        }catch(error){if(task.signal.aborted)throw error;}
+      }
+      const result=await automation.autoTimeline(virtualProject,{
         ...task,
         onProgress:ev=>task.onProgress({...ev,progress:0.52+(ev.progress||0)*0.40}),
-        arrange:activeConfig?rows=>eventPlanner.planRows(p,rows,activeConfig,analysisCache(),{
+        arrange:activeConfig?rows=>eventPlanner.planRows(virtualProject,rows,activeConfig,analysisCache(),{
           ...task,
           concurrency:4,
+          aiDialogueHits,
           onProgress:ev=>task.onProgress({...ev,progress:0.52+(ev.progress||0)*0.36}),
         }):null,
       });
-      if(activeConfig&&result.originalDialogue?.skipped>0){
+      if(aiDialogueHits?.size&&result.originalDialogue?.skipped>0){
+        try{
+          const recovered=require('./original-dialogue.cjs').restoreDialogue(result.project,aiDialogueHits);
+          result.project=recovered.project;
+          result.originalDialogue={inserted:recovered.inserted,skipped:recovered.skipped};
+        }catch{}
+      }else if(activeConfig&&result.originalDialogue?.skipped>0){
         try{
           task.onProgress({progress:0.90,label:'正在用模型补检未命中的原画对白'});
           const recovered=await require('./original-dialogue.cjs').restoreDialogueWithModel(result.project,automation.chat,activeConfig,{signal:task.signal});
-          result.project=engine.validateProject(recovered.project);
+          result.project=recovered.project;
           result.originalDialogue={inserted:recovered.inserted,skipped:recovered.skipped};
         }catch(error){if(task.signal.aborted)throw error;}
       }
+      result.project=engine.validateProject(isMulti?demapVirtualResult(p,result.project):result.project);
       task.onProgress({progress:0.94,label:'生成时间线和镜头缩略图'});
       result.project=await hydrate(result.project,{signal:task.signal});
       if(task.signal.aborted)throw new Error('已取消任务');
@@ -669,22 +794,97 @@ const calls={
     return {project,path:item.path,task:taskStates.get(project.id)||null};
   },
   async importFolder(){const r=await dialog.showOpenDialog(win,{title:'选择原片、文案和配音所在的文件夹',properties:['openDirectory']});return r.canceled?null:hydrate(await engine.importFolder(r.filePaths[0]));},
+  async addSources(current,explicitPaths){
+    let files=Array.isArray(explicitPaths)?explicitPaths.filter(Boolean):(typeof explicitPaths==='string'&&explicitPaths?[explicitPaths]:null);
+    if(!files?.length){
+      const result=await dialog.showOpenDialog(win,{title:'上传或添加原片视频（可多选）',properties:['openFile','multiSelections'],filters:[{name:'视频文件',extensions:engine.VIDEO.map(e=>e.slice(1))}]});
+      if(result.canceled||!result.filePaths?.length)return null;
+      files=result.filePaths;
+    }
+    for(const file of files){
+      if(!engine.VIDEO.includes(path.extname(file).toLowerCase()))throw new Error(`不支持此视频格式：${path.basename(file)}`);
+    }
+    const p=engine.validateProject(current);
+    const existing=normalizeSourceListForProject(p);
+    let added=0;
+    for(const file of files){
+      if(existing.some(s=>samePath(s.path,file)))continue;
+      if(existing.length>=50)throw new Error('最多支持上传 50 个原片视频。');
+      const probed=await engine.probe(file);
+      if(probed.kind!=='video')throw new Error('请选择视频文件。');
+      existing.push(probed);
+      added++;
+    }
+    if(!added)return hydrate(p);
+    p.sources=existing;
+    p.source=existing[0]||null;
+    delete p.matches;
+    if(!p.clips.length&&p.source){
+      p.clips=[{id:engine.id(),start:0,end:Math.min(15,p.source.duration),label:'片段 01',...(p.sources.length>1?{sourcePath:p.source.path}:{})}];
+    }
+    if(p.name==='未命名项目'&&p.source)p.name=path.parse(p.source.name).name+(p.sources.length>1?` 等${p.sources.length}片`:'');
+    return hydrate(p);
+  },
+  async removeSource(current,targetPath){
+    const p=engine.validateProject(current);
+    const remaining=normalizeSourceListForProject(p).filter(s=>!samePath(s.path,targetPath));
+    p.sources=remaining;
+    p.source=remaining[0]||null;
+    p.clips=p.clips.filter(c=>c.sourcePath?!samePath(c.sourcePath,targetPath):Boolean(p.source));
+    delete p.matches;
+    if(p.analysis?.sources){
+      p.analysis.sources=p.analysis.sources.filter(a=>!samePath(a.path,targetPath));
+    }
+    if(p.analysis?.sourceIndex?.sources){
+      const kept=p.analysis.sourceIndex.sources.filter(s=>!samePath(s.path,targetPath));
+      if(kept.length){
+        p.analysis.sourceIndex={
+          ...p.analysis.sourceIndex,
+          sources:kept,
+          chapters:kept.flatMap((s,idx)=>(s.chapters||[]).map(c=>({...c,sourceIndex:idx,sourcePath:s.path,sourceName:s.name}))),
+        };
+      }else{
+        delete p.analysis.sourceIndex;
+      }
+    }
+    if(!p.clips.length&&p.source){
+      p.clips=[{id:engine.id(),start:0,end:Math.min(15,p.source.duration),label:'片段 01',...(p.sources.length>1?{sourcePath:p.source.path}:{})}];
+    }
+    return hydrate(p);
+  },
+  async reorderSource(current,fromIndex,toIndex){
+    const p=engine.validateProject(current);
+    const list=[...normalizeSourceListForProject(p)];
+    if(fromIndex<0||fromIndex>=list.length||toIndex<0||toIndex>=list.length||fromIndex===toIndex)return hydrate(p);
+    const [item]=list.splice(fromIndex,1);
+    list.splice(toIndex,0,item);
+    p.sources=list;
+    p.source=list[0]||null;
+    delete p.matches;
+    if(p.analysis?.sourceIndex?.sources){
+      const reordered=list.map(s=>p.analysis.sourceIndex.sources.find(item=>samePath(item.path,s.path))).filter(Boolean);
+      if(reordered.length){
+        p.analysis.sourceIndex={
+          ...p.analysis.sourceIndex,
+          sources:reordered,
+          chapters:reordered.flatMap((s,idx)=>(s.chapters||[]).map(c=>({...c,sourceIndex:idx,sourcePath:s.path,sourceName:s.name}))),
+        };
+      }
+    }
+    return hydrate(p);
+  },
   async importFile(kind,current,explicitPath){
-    if(!['source','voice','script'].includes(kind))throw new Error('不支持的素材类型。');
-    const extensions=kind==='source'?engine.VIDEO:kind==='voice'?engine.AUDIO:engine.TEXT;
+    if(kind==='source')return calls.addSources(current,explicitPath);
+    if(!['voice','script'].includes(kind))throw new Error('不支持的素材类型。');
+    const extensions=kind==='voice'?engine.AUDIO:engine.TEXT;
     let file=explicitPath;
-    if(!file){const result=await dialog.showOpenDialog(win,{title:{source:'选择原片',voice:'选择配音',script:'选择文案'}[kind],properties:['openFile'],filters:[{name:'支持的文件',extensions:extensions.map(e=>e.slice(1))}]});if(result.canceled)return null;file=result.filePaths[0];}
+    if(!file){const result=await dialog.showOpenDialog(win,{title:{voice:'选择配音',script:'选择文案'}[kind],properties:['openFile'],filters:[{name:'支持的文件',extensions:extensions.map(e=>e.slice(1))}]});if(result.canceled)return null;file=result.filePaths[0];}
     if(!extensions.includes(path.extname(file).toLowerCase()))throw new Error('不支持此文件格式。');
     const p=engine.validateProject(current);
-    if(p.analysis&&['source','voice'].includes(kind))p.analysis[kind]=null;
+    if(p.analysis&&kind==='voice')p.analysis.voice=null;
     delete p.matches;
     if(kind==='script')p.script=await engine.readScript(file);
     else p[kind]=await engine.probe(file);
-    if(kind==='source'){
-      if(p.source.kind!=='video')throw new Error('请选择视频文件。');
-      p.clips=[{id:engine.id(),start:0,end:Math.min(15,p.source.duration),label:'片段 01'}];
-      if(p.name==='未命名项目')p.name=path.parse(file).name;
-    }
     return hydrate(p);
   },
   async save(project,file){
@@ -705,7 +905,7 @@ const calls={
     const r=await dialog.showSaveDialog(win,{title:'导出试剪视频',defaultPath:path.join(app.getPath('videos'),p.name.replace(/[<>:"/\\|?*]/g,'_')+'_试剪.mp4'),filters:[{name:'MP4 视频',extensions:['mp4']}]});
     if(r.canceled)return null;
     const output=r.filePath;
-    if(path.resolve(output).toLowerCase()===path.resolve(p.source.path).toLowerCase())throw new Error('请使用其他文件名，不能覆盖原片。');
+    if(projectSources(p).some(s=>path.resolve(output).toLowerCase()===path.resolve(s.path).toLowerCase()))throw new Error('请使用其他文件名，不能覆盖原片。');
     exportController=new AbortController();
     try{return await engine.exportVideo(p,output,{signal:exportController.signal,onProgress:data=>{if(!win.isDestroyed())win.webContents.send('yingxu:progress',data);}});}finally{exportController=null;}
   },

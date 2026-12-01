@@ -1,5 +1,10 @@
 const snap=s=>Math.round(s*30)/30;
 const uuid=()=>globalThis.crypto.randomUUID();
+const clipSourceDuration=(project,clip)=>{
+  const list=Array.isArray(project?.sources)&&project.sources.length?project.sources:(project?.source?[project.source]:[]);
+  const found=clip?.sourcePath?list.find(s=>s.path===clip.sourcePath):null;
+  return Number((found||list[0])?.duration)||0;
+};
 export function editTimeline(project,action){
   const clips=project.clips.map(c=>({...c})),i=clips.findIndex(c=>c.id===action.id),c=clips[i];
   if(!c)throw new Error('请先选择镜头');
@@ -14,13 +19,16 @@ export function editTimeline(project,action){
     if(at-c.start<1/30-1e-6||c.end-at<1/30-1e-6)throw new Error('请把播放头移到镜头中间再分割');
     clips.splice(i,1,{...c,end:at},{...c,id:uuid(),start:at,label:c.label+' · 后段'});
   }else if(action.type==='trim'){
+    const maxDur=clipSourceDuration(project,c);
     const start=action.edge==='start'?Math.max(0,Math.min(c.end-1/30,snap(action.at))):c.start;
-    const end=action.edge==='end'?Math.max(c.start+1/30,Math.min(project.source.duration,snap(action.at))):c.end;
+    const end=action.edge==='end'?Math.max(c.start+1/30,Math.min(maxDur,snap(action.at))):c.end;
     clips[i]={...c,start,end};
   }else if(action.type==='replace'){
     const duration=c.end-c.start;
-    const start=Math.max(0,Math.min(project.source.duration-duration,snap(action.start)));
-    clips[i]={...c,start,end:start+duration,posterUrl:action.posterUrl||undefined,weak:false};
+    const nextPath=action.sourcePath||c.sourcePath;
+    const maxDur=clipSourceDuration(project,{...c,sourcePath:nextPath});
+    const start=Math.max(0,Math.min(maxDur-duration,snap(action.start)));
+    clips[i]={...c,start,end:start+duration,...(nextPath?{sourcePath:nextPath}:{}),posterUrl:action.posterUrl||undefined,weak:false};
   }else throw new Error('不支持的镜头操作');
   if(clips.length>500)throw new Error('最多支持 500 个镜头');
   let matches=project.matches;

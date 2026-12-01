@@ -1,8 +1,8 @@
 import React,{useState,useEffect,useRef,useCallback} from 'react';
 import {createRoot} from 'react-dom/client';
 import {Clapperboard,Film,FolderOpen,Save,ArrowUpRight,Plus,Play,Pause,ChevronLeft,ChevronRight,
-  Volume2,VolumeX,Music2,FileText,SlidersHorizontal,Settings2,Layers3,Scissors,Check,CheckCircle2,
-  X,ArrowUp,ArrowDown,Trash2,FolderInput,Monitor,Smartphone,LoaderCircle,Minus,Keyboard,AlertCircle,
+  Volume2,VolumeX,Music2,FileText,SlidersHorizontal,Settings2,Layers3,Check,CheckCircle2,
+  X,FolderInput,Monitor,Smartphone,Tv,LoaderCircle,Minus,Keyboard,AlertCircle,
   PanelLeftClose,Expand,RotateCcw,ArrowRight,ChevronDown,FilePlus2,ScanLine,AudioLines,Folder,Clock3,Sparkles,Mic} from 'lucide-react';
 import './style.css';
 import ToolsPanel from './ToolsPanel';
@@ -18,7 +18,7 @@ const api=async(name,...args)=>{
   if(native){const result=await window.yingxu.call(name,...args);if(!result.ok)throw new Error(result.error);return result.value;}
   if(name==='environment')return {ffmpeg:true,version:'0.6.2',preview:true};
   if(name==='demo')return fetch('/demo.json').then(r=>{if(!r.ok)throw new Error('示例素材暂不可用，请在桌面版导入素材。');return r.json();});
-  if(name==='newProject')return {format:'yingxu-project',version:1,id:crypto.randomUUID(),name:'未命名项目',clips:[],settings:{ratio:'16:9',blackBar:true,barHeight:180,audio:'source'}};
+  if(name==='newProject')return {format:'yingxu-project',version:1,id:crypto.randomUUID(),name:'未命名项目',source:null,sources:[],clips:[],settings:{ratio:'16:9',blackBar:true,barHeight:180,audio:'source',scale:100,uniformScale:true,scaleX:100,scaleY:100,posX:0,posY:0}};
   if(name==='toolsStatus')return {asr:true,draft:true,models:['tiny','small','large-v3'],preview:true};
   if(name==='getModelSettings')return {baseUrl:'',model:'',hasKey:false,chatModels:[],chat:{baseUrl:'',model:'',hasKey:false}};
   if(name==='recentProjects')return [];
@@ -30,15 +30,41 @@ const time=(seconds=0,precise=false)=>{
   const s=Math.max(0,Number(seconds)||0),h=Math.floor(s/3600),m=Math.floor(s/60)%60;
   return `${h?String(h).padStart(2,'0')+':':''}${String(m).padStart(2,'0')}:${String(Math.floor(s)%60).padStart(2,'0')}${precise?'.'+String(Math.round(s%1*100)%100).padStart(2,'0'):''}`;
 };
-const parseTime=value=>{const parts=String(value).trim().split(':').map(Number);if(parts.some(n=>!Number.isFinite(n)||n<0)||parts.length>3)return NaN;return parts.reduce((n,p)=>n*60+p,0);};
-const formatMark=s=>`${String(Math.floor(s/3600)).padStart(2,'0')}:${String(Math.floor(s/60)%60).padStart(2,'0')}:${(s%60).toFixed(2).padStart(5,'0')}`;
 const bytes=b=>b>1e9?`${(b/1e9).toFixed(2)} GB`:`${Math.round(b/1e6)} MB`;
+const getSources=p=>Array.isArray(p?.sources)&&p.sources.length?p.sources:(p?.source?[p.source]:[]);
+const clipSource=(p,c)=>{const list=getSources(p);return (c?.sourcePath&&list.find(s=>s.path===c.sourcePath))||list[0]||null;};
+const canvasSize=ratio=>ratio==='9:16'?[1080,1920]:ratio==='4:3'?[1440,1080]:[1920,1080];
+const videoTransformStyle=settings=>{
+  const [cw,ch]=canvasSize(settings?.ratio);
+  const uniform=settings?.uniformScale!==false;
+  const sx=(uniform?(settings?.scale??100):(settings?.scaleX??100))/100;
+  const sy=(uniform?(settings?.scale??100):(settings?.scaleY??100))/100;
+  const px=Number(settings?.posX)||0,py=Number(settings?.posY)||0;
+  if(sx===1&&sy===1&&px===0&&py===0)return undefined;
+  return {transform:`translate(${(px/cw)*100}%, ${(-py/ch)*100}%) scale(${sx}, ${sy})`,transformOrigin:'center center'};
+};
+function NumericInput({value,min,max,step=1,disabled,onCommit,...rest}){
+  const [draft,setDraft]=useState(String(value));
+  const focused=useRef(false);
+  useEffect(()=>{if(!focused.current)setDraft(String(value));},[value]);
+  const commit=raw=>{
+    const parsed=Math.round(Number(raw));
+    if(raw===''||raw==='-'||!Number.isFinite(parsed)){setDraft(String(value));return;}
+    const clamped=Math.max(min,Math.min(max,parsed));
+    setDraft(String(clamped));onCommit(clamped);
+  };
+  return <input {...rest} type="number" min={min} max={max} step={step} disabled={disabled} value={draft}
+    onFocus={()=>{focused.current=true;}}
+    onChange={e=>{const raw=e.target.value;setDraft(raw);const parsed=Math.round(Number(raw));if(raw!==''&&raw!=='-'&&Number.isFinite(parsed))onCommit(Math.max(min,Math.min(max,parsed)));}}
+    onBlur={e=>{focused.current=false;commit(e.target.value);}}
+    onKeyDown={e=>{if(e.key==='Enter'){commit(e.currentTarget.value);e.currentTarget.blur();}}}/>;
+}
 const IconButton=({icon:Icon,label,onClick,active,disabled,children,...props})=><button className={`icon-button ${active?'active':''}`} title={label} aria-label={label} onClick={onClick} disabled={disabled} {...props}><Icon size={17}/>{children}</button>;
 
 function App(){
   const [project,setProject]=useState(null),[env,setEnv]=useState({}),[busy,setBusy]=useState('正在准备工作区'),[toast,setToast]=useState(null);
   const [selected,setSelected]=useState(null),[mode,setMode]=useState('timeline'),[playing,setPlaying]=useState(false),[muted,setMuted]=useState(false);
-  const [sourceTime,setSourceTime]=useState(0),[voiceTime,setVoiceTime]=useState(0),[marks,setMarks]=useState({start:'00:00:00.00',end:'00:00:15.00'});
+  const [sourceTime,setSourceTime]=useState(0),[voiceTime,setVoiceTime]=useState(0);
   const [dirty,setDirty]=useState(false),[savedPath,setSavedPath]=useState(null),[savedAt,setSavedAt]=useState(null);
   const [modal,setModal]=useState(null),[assetFilter,setAssetFilter]=useState('all'),[zoom,setZoom]=useState(1),[exportState,setExportState]=useState(null);
   const [toolJob,setToolJob]=useState(null),[projectTasks,setProjectTasks]=useState({}),[toolTab,setToolTab]=useState('recognition');
@@ -49,8 +75,11 @@ function App(){
   const [rename,setRename]=useState(false),[isVoicePlaying,setIsVoicePlaying]=useState(false);
   const [exportMenu,setExportMenu]=useState(false),[draftNameInput,setDraftNameInput]=useState('');
   const history=useRef({undo:[],redo:[]}),[historyTick,setHistoryTick]=useState(0),[replaceClipId,setReplaceClipId]=useState(null);
-  const player=useRef(null),voicePlayer=useRef(null),stage=useRef(null),projectRef=useRef(project),selectedRef=useRef(selected),modeRef=useRef(mode),toastTimer=useRef(null),audition=useRef(false);
+  const [previewSourcePath,setPreviewSourcePath]=useState('');
+  const player=useRef(null),voicePlayer=useRef(null),stage=useRef(null),projectRef=useRef(project),selectedRef=useRef(selected),modeRef=useRef(mode),toastTimer=useRef(null),audition=useRef(false),pendingVideoRef=useRef(null);
   const clips=project?.clips||[],clip=clips.find(c=>c.id===selected),clipIndex=clips.findIndex(c=>c.id===selected);
+  const sources=getSources(project);
+  const activeVideoSource=mode==='timeline'?clipSource(project,clip):(sources.find(s=>s.path===previewSourcePath)||project?.source||null);
   const total=clips.reduce((sum,c)=>sum+c.end-c.start,0),offset=clips.slice(0,Math.max(0,clipIndex)).reduce((sum,c)=>sum+c.end-c.start,0);
   const voiceMode=['voice','story'].includes(project?.settings.audio);
   const soundPlan=project?audioPlan(project):[];
@@ -65,10 +94,6 @@ function App(){
     (async()=>{try{const environment=await api('environment');if(cancelled)return;setEnv(environment);if(native){const restored=await api('bootstrap');if(!cancelled)accept(restored.project,restored.path);}else{try{const demo=await api('demo');if(!cancelled)accept(demo);}catch{if(!cancelled)accept(await api('newProject'));}}}catch(e){notice(e.message,'error');}finally{if(!cancelled)setBusy('');}})();
     return()=>{cancelled=true;clearTimeout(toastTimer.current);};
   },[]);
-  useEffect(()=>{
-    if(!clip)return;
-    setMarks({start:formatMark(clip.start),end:formatMark(clip.end)});
-  },[selected,clip?.start,clip?.end,project?.source?.path]);
   useEffect(()=>{if(native)return window.yingxu.onProgress(data=>setExportState(s=>({...s,...data})));},[]);
   useEffect(()=>{if(native)api('setDirty',dirty).catch(()=>{});},[dirty]);
   useEffect(()=>{if(native)return window.yingxu.onToolProgress(data=>{
@@ -143,7 +168,32 @@ function App(){
     });
   };
   const importFolder=()=>{if(checkDiscard())action('正在读取素材和文案',async()=>{const p=await api('importFolder');if(p){accept(p);setDirty(true);notice('素材已导入，可以开始标记片段');}});};
-  const importFile=(kind,path)=>{if(currentTask?.running||exportState?.running){notice('当前项目有任务正在运行，请等待完成或取消后再替换素材；也可以点右上角「新建项目」并行处理其他片子。');return;}return action('正在导入素材',async()=>{const p=await api('importFile',kind,projectRef.current,path);if(p){const keep=selectedRef.current;accept(p,savedPath);if(kind!=='source')setSelected(keep);setDirty(true);notice('素材已导入');}});};
+  const importSources=explicitPaths=>{
+    if(currentTask?.running||exportState?.running){notice('当前项目有任务正在运行，请等待完成或取消后再调整原片；也可以点右上角「新建项目」并行处理其他片子。');return;}
+    return action('正在导入原片视频',async()=>{
+      const p=await api('addSources',projectRef.current,explicitPaths);
+      if(p){const keep=selectedRef.current;accept(p,savedPath);if(p.clips.some(c=>c.id===keep))setSelected(keep);setDirty(true);notice(`已加载 ${getSources(p).length} 个原片视频`);}
+    });
+  };
+  const removeSourceFile=targetPath=>{
+    if(currentTask?.running||exportState?.running){notice('当前项目有任务正在运行，请等待完成或取消后再移除原片。');return;}
+    return action('正在移除原片',async()=>{
+      const p=await api('removeSource',projectRef.current,targetPath);
+      if(p){accept(p,savedPath);if(previewSourcePath===targetPath)setPreviewSourcePath('');setDirty(true);notice('已移除该原片视频');}
+    });
+  };
+  const reorderSourceFile=(fromIdx,toIdx)=>{
+    if(currentTask?.running||exportState?.running)return;
+    return action('正在调整原片顺序',async()=>{
+      const p=await api('reorderSource',projectRef.current,fromIdx,toIdx);
+      if(p){accept(p,savedPath);setDirty(true);}
+    });
+  };
+  const importFile=(kind,path)=>{
+    if(kind==='source')return importSources(path);
+    if(currentTask?.running||exportState?.running){notice('当前项目有任务正在运行，请等待完成或取消后再替换素材；也可以点右上角「新建项目」并行处理其他片子。');return;}
+    return action('正在导入素材',async()=>{const p=await api('importFile',kind,projectRef.current,path);if(p){const keep=selectedRef.current;accept(p,savedPath);if(kind!=='source')setSelected(keep);setDirty(true);notice('素材已导入');}});
+  };
   const openProject=()=>{if(exportState?.running){notice('请先等待视频导出完成，或取消导出。');return;}action('正在打开项目',async()=>{await archiveCurrentIfNeeded();const result=await api('open');if(result){agentDraftRef.current='';accept(result.project,result.path);setToolJob(result.task||null);setModal(null);notice('项目已打开');}});};
   const openRecentProject=file=>{if(exportState?.running){notice('请先等待视频导出完成，或取消导出。');return;}action('正在切换项目',async()=>{await archiveCurrentIfNeeded();const result=await api('openRecentProject',file);agentDraftRef.current='';accept(result.project,result.path);setToolJob(result.task||null);setModal(null);notice(result.task?.running?`已切换到「${result.project.name}」（后台任务进行中）`:'项目已打开');});};
   const showRecentProjects=()=>{setExportMenu(false);player.current?.pause();voicePlayer.current?.pause();setModal('recent');};
@@ -177,9 +227,22 @@ function App(){
     }catch(error){setExportState(state=>state?({...state,result:{...state.result,registerMessage:error.message}}):state);}
   };
   const goClip=(id,autoplay=false)=>{
-    const c=projectRef.current?.clips.find(c=>c.id===id);if(!c)return;
-    selectedRef.current=c.id;setSelected(c.id);setMarks({start:formatMark(c.start),end:formatMark(c.end)});
-    if(player.current){player.current.currentTime=c.start;if(autoplay)player.current.play().catch(e=>notice('此格式暂无法预览，可尝试 MP4 文件。','error'));else{player.current.pause();voicePlayer.current?.pause();}}
+    const p=projectRef.current,c=p?.clips.find(c=>c.id===id);if(!c)return;
+    const list=getSources(p);
+    const prevClip=p?.clips.find(item=>item.id===selectedRef.current);
+    const prevSrc=modeRef.current==='timeline'?clipSource(p,prevClip):(list.find(s=>s.path===previewSourcePath)||p?.source);
+    const nextSrc=clipSource(p,c);
+    const switchingVideo=Boolean(nextSrc?.url&&prevSrc?.url&&nextSrc.url!==prevSrc.url);
+    selectedRef.current=c.id;setSelected(c.id);
+    if(player.current){
+      if(switchingVideo){
+        pendingVideoRef.current={time:c.start,play:autoplay};
+      }else{
+        player.current.currentTime=c.start;
+        if(autoplay)player.current.play().catch(e=>notice('此格式暂无法预览，可尝试 MP4 文件。','error'));
+        else{player.current.pause();voicePlayer.current?.pause();}
+      }
+    }
     setSourceTime(c.start);
   };
   const togglePlay=()=>{
@@ -215,12 +278,20 @@ function App(){
       if(local>=part.duration-.008||video.ended){
         const next=plan[i+1];
         if(!next){audio.pause();video.pause();setPlaying(false);setVoiceTime(part.start+part.duration);setSourceTime(part.sourceStart+part.duration);return;}
-        selectedRef.current=next.clipId;setSelected(next.clipId);video.currentTime=next.sourceStart;
+        const nextClipObj=p?.clips.find(c=>c.id===next.clipId),prevClipObj=p?.clips.find(c=>c.id===selectedRef.current);
+        const nextUrl=clipSource(p,nextClipObj)?.url,prevUrl=clipSource(p,prevClipObj)?.url;
+        selectedRef.current=next.clipId;setSelected(next.clipId);
+        if(nextUrl&&prevUrl&&nextUrl!==prevUrl){
+          pendingVideoRef.current={time:next.sourceStart,play:true};
+        }else{
+          video.currentTime=next.sourceStart;
+          video.play().catch(()=>{});
+        }
         if(next.kind==='voice'){if(part.kind!=='voice'||Math.abs(audio.currentTime-next.voiceStart)>.12)audio.currentTime=next.voiceStart;if(audio.paused)audio.play().catch(()=>{});}else audio.pause();
-        video.play().catch(()=>{});setVoiceTime(next.start);setSourceTime(next.sourceStart);
+        setVoiceTime(next.start);setSourceTime(next.sourceStart);
       }else{
         const expected=part.sourceStart+local;
-        if(voiceClock&&!video.seeking&&Math.abs(video.currentTime-expected)>.12)video.currentTime=expected;
+        if(voiceClock&&!pendingVideoRef.current&&video.readyState>=1&&!video.seeking&&Math.abs(video.currentTime-expected)>.12)video.currentTime=expected;
         if(now-lastPaint>45){setVoiceTime(part.start+local);setSourceTime(expected);lastPaint=now;}
       }
       request=requestAnimationFrame(tick);
@@ -231,23 +302,25 @@ function App(){
     if(!player.current)return;
     if(mode==='source'){player.current.currentTime=seconds;setSourceTime(seconds);return;}
     let remaining=seconds;
-    for(let i=0;i<clips.length;i++){const c=clips[i],duration=c.end-c.start;if(remaining<duration||i===clips.length-1){selectedRef.current=c.id;setSelected(c.id);player.current.currentTime=c.start+Math.min(remaining,duration);setSourceTime(player.current.currentTime);setMarks({start:formatMark(c.start),end:formatMark(c.end)});break;}remaining-=duration;}
+    for(let i=0;i<clips.length;i++){
+      const c=clips[i],duration=c.end-c.start;
+      if(remaining<duration||i===clips.length-1){
+        const curClip=clips.find(item=>item.id===selectedRef.current);
+        const switching=clipSource(projectRef.current,c)?.url!==clipSource(projectRef.current,curClip)?.url;
+        const seekTarget=c.start+Math.min(remaining,duration);
+        selectedRef.current=c.id;setSelected(c.id);
+        if(switching){pendingVideoRef.current={time:seekTarget,play:playing};}
+        else{player.current.currentTime=seekTarget;}
+        setSourceTime(seekTarget);
+        break;
+      }
+      remaining-=duration;
+    }
     const part=soundPlan.find(p=>seconds<p.start+p.duration)||soundPlan.at(-1);
     if(voicePlayer.current&&part){voicePlayer.current.currentTime=part.voiceStart+Math.max(0,seconds-part.start);if(part.kind!=='voice')voicePlayer.current.pause();else if(playing)voicePlayer.current.play().catch(()=>{});}setVoiceTime(seconds);
   };
-  const applyMarks=(add=false)=>{
-    const start=parseTime(marks.start),end=parseTime(marks.end);
-    if(!project?.source||!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start||end>project.source.duration+.01){notice('请填写有效入出点，且不能超出原片时长。','error');return;}
-    const c={...(!add&&clip?clip:{}),id:add||!clip?crypto.randomUUID():clip.id,start,end,label:add||!clip?`片段 ${String(clips.length+1).padStart(2,'0')}`:clip.label};
-    player.current?.pause();voicePlayer.current?.pause();
-    change(p=>({...p,clips:add||!clip?[...p.clips,c]:p.clips.map(item=>item.id===c.id?c:item)}));setSelected(c.id);
-    if(player.current)player.current.currentTime=start;setSourceTime(start);
-    notice(add?'已添加到时间线':'入出点已更新');
-  };
-  const setMark=kind=>{if(!project?.source)return;setMarks(m=>({...m,[kind]:formatMark(player.current?.currentTime||0)}));};
-  const moveClip=direction=>{if(!clip)return;const target=clipIndex+direction;if(target<0||target>=clips.length)return;change(p=>{const next=[...p.clips];[next[clipIndex],next[target]]=[next[target],next[clipIndex]];return {...p,clips:next};});};
-  const removeClip=()=>{if(!clip)return;player.current?.pause();voicePlayer.current?.pause();const next=clips[clipIndex+1]||clips[clipIndex-1];change(p=>({...p,clips:p.clips.filter(c=>c.id!==clip.id)}));setSelected(next?.id||null);if(next&&player.current){player.current.currentTime=next.start;setSourceTime(next.start);}};
   const setting=(key,value)=>{if(key==='audio'){player.current?.pause();voicePlayer.current?.pause();setPlaying(false);}change(p=>({...p,settings:{...p.settings,[key]:value}}));};
+  const updateSettings=patch=>change(p=>({...p,settings:{...p.settings,...patch}}));
   const restoreHistory=direction=>{
     if(busy||toolJob?.running||exportState?.running)return;
     const from=history.current[direction],to=history.current[direction==='undo'?'redo':'undo'];if(!from.length)return;
@@ -292,15 +365,21 @@ function App(){
       else if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='b'){e.preventDefault();editClip({type:'split',id:selected});}
       else if(e.key==='Delete'){e.preventDefault();editClip({type:'remove',id:selected});}
       else if(e.code==='Space'){e.preventDefault();togglePlay();}
-      else if(e.key.toLowerCase()==='i')setMark('start');else if(e.key.toLowerCase()==='o')setMark('end');
     };window.addEventListener('keydown',handler);return()=>window.removeEventListener('keydown',handler);
   });
   useEffect(()=>{if(!native)return;return window.yingxu.onCommand(command=>({new:newProject,open:openProject,recent:showRecentProjects,save:saveProject,saveAndClose:()=>saveProject(true)}[command]?.()));});
   const drop=async e=>{
     e.preventDefault();if(!native){notice('请在桌面版中拖入本地文件');return;}
-    const file=e.dataTransfer.files[0];if(!file)return;const filePath=window.yingxu.filePath(file),ext=file.name.split('.').pop().toLowerCase();
-    const kind=['docx','txt','md'].includes(ext)?'script':['wav','mp3','m4a','aac','flac','ogg'].includes(ext)?'voice':'source';
-    await importFile(kind,filePath);
+    const files=[...e.dataTransfer.files];if(!files.length)return;
+    const videoPaths=[];let otherFile=null;
+    for(const f of files){
+      const fp=window.yingxu.filePath(f),ext=f.name.split('.').pop().toLowerCase();
+      if(['docx','txt','md'].includes(ext))otherFile={kind:'script',path:fp};
+      else if(['wav','mp3','m4a','aac','flac','ogg'].includes(ext))otherFile={kind:'voice',path:fp};
+      else videoPaths.push(fp);
+    }
+    if(videoPaths.length)await importSources(videoPaths);
+    if(otherFile)await importFile(otherFile.kind,otherFile.path);
   };
   const toggleVoice=()=>{if(!voicePlayer.current)return;if(isVoicePlaying)voicePlayer.current.pause();else{audition.current=true;player.current?.pause();voicePlayer.current.currentTime=0;voicePlayer.current.play().catch(()=>notice('配音播放失败','error'));}};
   const currentTask=(project?.id&&projectTasks[project.id])||null;
@@ -342,7 +421,9 @@ function App(){
       modelRefreshKey={modal==='tools'?0:1}
       voiceRefreshKey={modal==='voice'?0:1}
       onDraftChange={text=>{agentDraftRef.current=text;}}
-      onImportSource={explicitPath=>importFile('source',explicitPath)}
+      onImportSource={explicitPaths=>importSources(explicitPaths)}
+      onRemoveSource={removeSourceFile}
+      onReorderSource={reorderSourceFile}
       onProjectChange={p=>applyProjectUpdate(p,'change')}
       onCompleteMatch={p=>applyProjectUpdate(p,'install')}
       runTool={runTool} job={activeJob} onDismissJob={dismissJob} notify={notice}
@@ -361,8 +442,8 @@ function App(){
       <div className="panel-heading"><h2>素材库 <span>{[project?.source,project?.voice,project?.script].filter(Boolean).length.toString().padStart(2,'0')}</span></h2><IconButton icon={Plus} label="添加素材" onClick={()=>setModal('assets')} disabled={disabled}/></div>
       <div className="asset-filters">{[['all','全部'],['source','视频'],['voice','音频'],['script','文案']].map(([key,label])=><button key={key} className={assetFilter===key?'active':''} onClick={()=>setAssetFilter(key)}>{label}</button>)}</div>
       <div className="asset-list">
-        {project?.source&&['all','source'].includes(assetFilter)&&<button className={`asset-item ${mode==='source'?'asset-selected':''}`} onClick={()=>{setMode('source');player.current?.pause();}}>
-          <div className="asset-thumb video-thumb"><img src={project.source.posterUrl} alt="原片缩略图"/><Film size={11}/></div><div className="asset-copy"><strong title={project.source.name}>{project.source.name}</strong><span>{time(project.source.duration)} <i/> {project.source.width} × {project.source.height}</span></div><span className="asset-type">原片</span></button>}
+        {['all','source'].includes(assetFilter)&&sources.map((src,idx)=><button key={src.path} className={`asset-item ${mode==='source'&&activeVideoSource?.path===src.path?'asset-selected':''}`} onClick={()=>{setPreviewSourcePath(src.path);setMode('source');player.current?.pause();setSourceTime(0);if(player.current&&activeVideoSource?.path===src.path)player.current.currentTime=0;}}>
+          <div className="asset-thumb video-thumb"><img src={src.posterUrl} alt="原片缩略图"/><Film size={11}/></div><div className="asset-copy"><strong title={src.name}>{src.name}</strong><span>{time(src.duration)} <i/> {src.width} × {src.height}</span></div><span className="asset-type">{sources.length>1?`原片${idx+1}`:'原片'}</span></button>)}
         {project?.voice&&['all','voice'].includes(assetFilter)&&<button className={`asset-item ${isVoicePlaying?'asset-selected':''}`} onClick={toggleVoice}><div className="asset-thumb audio-thumb"><AudioLines size={24}/></div><div className="asset-copy"><strong title={project.voice.name}>{project.voice.name}</strong><span>{time(project.voice.duration)} <i/> 点击试听</span></div><span className="asset-type">配音</span></button>}
         {project?.script&&['all','script'].includes(assetFilter)&&<button className="asset-item" onClick={()=>setModal('script')}><div className="asset-thumb script-thumb"><FileText size={22}/></div><div className="asset-copy"><strong title={project.script.name}>{project.script.name}</strong><span>{project.script.text.replace(/\s/g,'').length.toLocaleString()} 字 <i/> 点击查看</span></div><span className="asset-type">文案</span></button>}
         {!hasSource&&<div className="empty-assets"><FolderOpen size={26}/><p>把素材放进来</p><span>支持视频、配音和 Word 文案</span></div>}
@@ -378,36 +459,64 @@ function App(){
     <main className="preview-panel">
       <div className="preview-header"><h2>画面预览</h2><div className="segmented preview-modes"><button className={mode==='timeline'?'active':''} onClick={()=>{setMode('timeline');player.current?.pause();if(clip)goClip(clip.id);}}>时间线</button><button className={mode==='source'?'active':''} onClick={()=>{setMode('source');player.current?.pause();}}>原片</button></div><span className="preview-resolution">{project?.settings.ratio||'16:9'}<span>30 FPS</span></span></div>
       <div className="preview-space">
-        <div ref={stage} className={`video-stage ${project?.settings.ratio==='9:16'?'portrait':''}`}>
-          {hasSource?<><video ref={player} src={project.source.url} poster={project.source.posterUrl} preload="metadata" muted={muted||(mode==='timeline'&&project.settings.audio!=='source'&&!(project.settings.audio==='story'&&clip?.audioRole==='original'))} onLoadedMetadata={()=>{if(player.current){player.current.currentTime=clip?.start||0;setSourceTime(clip?.start||0);}}} onTimeUpdate={updateTime} onPlay={()=>setPlaying(true)} onPause={()=>{if(player.current?.ended&&modeRef.current==='timeline'&&['voice','story'].includes(projectRef.current?.settings.audio))return;setPlaying(false);if(!audition.current)voicePlayer.current?.pause();}} onEnded={()=>{if(modeRef.current==='timeline'&&['voice','story'].includes(projectRef.current?.settings.audio))return;setPlaying(false);voicePlayer.current?.pause();}} onError={()=>notice('当前视频格式无法预览，请尝试 H.264 编码的 MP4。','error')} onClick={togglePlay}/>
+        <div ref={stage} className={`video-stage ${project?.settings.ratio==='9:16'?'portrait':project?.settings.ratio==='4:3'?'ratio-4-3':''}`}>
+          {hasSource?<><video ref={player} src={activeVideoSource?.url||project.source.url} poster={activeVideoSource?.posterUrl||project.source.posterUrl} preload="metadata" style={videoTransformStyle(project?.settings)} muted={muted||(mode==='timeline'&&project.settings.audio!=='source'&&!(project.settings.audio==='story'&&clip?.audioRole==='original'))} onLoadedMetadata={()=>{if(!player.current)return;const pending=pendingVideoRef.current;if(pending){pendingVideoRef.current=null;player.current.currentTime=pending.time;setSourceTime(pending.time);if(pending.play)player.current.play().catch(()=>notice('此视频格式无法直接播放，可尝试 MP4（H.264）文件。','error'));}else{const t=modeRef.current==='timeline'?(clip?.start||0):0;player.current.currentTime=t;setSourceTime(t);}}} onTimeUpdate={updateTime} onPlay={()=>setPlaying(true)} onPause={()=>{if(pendingVideoRef.current?.play)return;if(player.current?.ended&&modeRef.current==='timeline'&&['voice','story'].includes(projectRef.current?.settings.audio))return;setPlaying(false);if(!audition.current)voicePlayer.current?.pause();}} onEnded={()=>{if(modeRef.current==='timeline'&&['voice','story'].includes(projectRef.current?.settings.audio))return;setPlaying(false);voicePlayer.current?.pause();}} onError={()=>notice('当前视频格式无法预览，请尝试 H.264 编码的 MP4。','error')} onClick={togglePlay}/>
           {project.settings.blackBar&&<div className="subtitle-mask" style={{height:`${project.settings.barHeight/(project.settings.ratio==='9:16'?1920:1080)*100}%`}}/>}
-          <div className="preview-badge"><span/>{mode==='source'?'原片预览':'试剪预览'}</div>
+          <div className="preview-badge"><span/>{mode==='source'?(sources.length>1&&activeVideoSource?`原片预览 · ${activeVideoSource.name}`:'原片预览'):'试剪预览'}</div>
           {!playing&&<button className="stage-play" onClick={togglePlay} aria-label="播放画面"><Play size={25} fill="currentColor"/></button>}
           </>:<div className="empty-stage"><Clapperboard size={46} strokeWidth={1}/><h3>从一段原片开始</h3><p>导入素材，标记你想留下的画面。</p><button className="button primary" onClick={importFolder}><Plus size={16}/>导入素材</button><button className="text-button" onClick={loadDemo}>打开本次试剪示例 <ArrowRight size={13}/></button></div>}
           {busy&&<div className="loading-scrim"><LoaderCircle size={25} className="spin"/><span>{busy}</span></div>}
         </div>
       </div>
       <div className="transport">
-        <input type="range" className="seekbar" aria-label="播放进度" min="0" max={mode==='source'?(project?.source?.duration||1):total||1} step="0.01" value={mode==='source'?sourceTime:timelineTime} disabled={!hasSource} onChange={e=>seek(Number(e.target.value))} style={{'--progress':`${(mode==='source'?sourceTime/(project?.source?.duration||1):timelineTime/(total||1))*100}%`}}/>
-        <div className="transport-row"><div className="transport-left"><IconButton icon={Volume2} label={muted?'取消静音':'静音'} onClick={()=>setMuted(!muted)} active={muted}/><span className="time-display">{time(mode==='source'?sourceTime:timelineTime,true)}<span> / {time(mode==='source'?project?.source?.duration:total,true)}</span></span></div>
+        <input type="range" className="seekbar" aria-label="播放进度" min="0" max={mode==='source'?(activeVideoSource?.duration||1):total||1} step="0.01" value={mode==='source'?sourceTime:timelineTime} disabled={!hasSource} onChange={e=>seek(Number(e.target.value))} style={{'--progress':`${(mode==='source'?sourceTime/(activeVideoSource?.duration||1):timelineTime/(total||1))*100}%`}}/>
+        <div className="transport-row"><div className="transport-left"><IconButton icon={Volume2} label={muted?'取消静音':'静音'} onClick={()=>setMuted(!muted)} active={muted}/><span className="time-display">{time(mode==='source'?sourceTime:timelineTime,true)}<span> / {time(mode==='source'?activeVideoSource?.duration:total,true)}</span></span></div>
           <div className="playback-buttons"><IconButton icon={ChevronLeft} label="上一个片段" onClick={()=>goClip(clips[Math.max(0,clipIndex-1)]?.id)} disabled={!clips.length}/><button className="transport-play" onClick={togglePlay} aria-label={playing?'暂停':'播放'} disabled={!hasSource}>{playing?<Pause size={18} fill="currentColor"/>:<Play size={18} fill="currentColor"/>}</button><IconButton icon={ChevronRight} label="下一个片段" onClick={()=>goClip(clips[Math.min(clips.length-1,clipIndex+1)]?.id)} disabled={!clips.length}/></div>
           <div className="transport-right"><span className="preview-quality">适应画布</span><IconButton icon={Expand} label="全屏预览" onClick={()=>stage.current?.requestFullscreen?.()}/></div>
         </div>
       </div>
-      <div className="preview-footnote"><span><Keyboard size={13}/><kbd>Space</kbd> 播放 / 暂停</span><span><kbd>I</kbd> 入点 <kbd>O</kbd> 出点</span><button onClick={()=>setModal('tools')}>工具与设置 <span className="tiny-dot"/> v{env.version||'0.6.2'}</button></div>
+      <div className="preview-footnote"><span><Keyboard size={13}/><kbd>Space</kbd> 播放 / 暂停</span><button onClick={()=>setModal('tools')}>工具与设置 <span className="tiny-dot"/> v{env.version||'0.6.2'}</button></div>
     </main>
 
     <aside className="inspector">
-      <div className="panel-heading"><h2>片段设置</h2><SlidersHorizontal size={16} className="muted"/></div>
-      <div className="inspector-content"><div className="section-label">当前片段 <span>{clip?`${String(clipIndex+1).padStart(2,'0')} / ${String(clips.length).padStart(2,'0')}`:'未选择'}</span></div>
-        <div className="clip-name-row"><Scissors size={15}/><input aria-label="片段名称" value={clip?.label||''} placeholder="选择一个片段" disabled={!clip||disabled} onChange={e=>change(p=>({...p,clips:p.clips.map(c=>c.id===selected?{...c,label:e.target.value}:c)}))}/></div>
-        <div className="mark-grid">{[['start','入点','I'],['end','出点','O']].map(([key,label,kbd])=><div className="mark-field" key={key}><label htmlFor={`mark-${key}`}>{label}<kbd>{kbd}</kbd></label><input id={`mark-${key}`} value={marks[key]} disabled={!hasSource||disabled} onChange={e=>setMarks(m=>({...m,[key]:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter')applyMarks();}}/><button disabled={!hasSource||disabled} onClick={()=>setMark(key)}>用当前画面</button></div>)}</div>
-        <div className="clip-duration"><span>片段时长</span><strong>{time(Math.max(0,parseTime(marks.end)-parseTime(marks.start)),true)}</strong></div>
-        <button className="button apply-button" disabled={!hasSource||disabled} onClick={()=>applyMarks(false)}><Check size={15}/>应用入出点</button>
-        <div className="clip-actions"><button disabled={!hasSource||disabled} onClick={()=>applyMarks(true)}><Plus size={14}/>添加为新片段</button><div><IconButton icon={ArrowUp} label="片段前移" onClick={()=>moveClip(-1)} disabled={!clip||clipIndex===0||disabled}/><IconButton icon={ArrowDown} label="片段后移" onClick={()=>moveClip(1)} disabled={!clip||clipIndex===clips.length-1||disabled}/><IconButton icon={Trash2} label="删除片段" onClick={removeClip} disabled={!clip||disabled}/></div></div>
-        <div className="inspector-divider"/>
+      <div className="panel-heading"><h2>画面与导出</h2><SlidersHorizontal size={16} className="muted"/></div>
+      <div className="inspector-content">
         <div className="section-label">画布设置</div>
-        <div className="ratio-options"><button className={project?.settings.ratio==='16:9'?'active':''} disabled={!project||disabled} onClick={()=>setting('ratio','16:9')}><Monitor size={19}/><span>16:9 <small>横屏</small></span>{project?.settings.ratio==='16:9'&&<Check size={13}/>}</button><button className={project?.settings.ratio==='9:16'?'active':''} disabled={!project||disabled} onClick={()=>setting('ratio','9:16')}><Smartphone size={18}/><span>9:16 <small>竖屏</small></span>{project?.settings.ratio==='9:16'&&<Check size={13}/>}</button></div>
+        <div className="ratio-options">
+          <button className={project?.settings.ratio==='16:9'?'active':''} disabled={!project||disabled} onClick={()=>setting('ratio','16:9')}><Monitor size={17}/><span>16:9 <small>横屏</small></span>{project?.settings.ratio==='16:9'&&<Check size={12}/>}</button>
+          <button className={project?.settings.ratio==='4:3'?'active':''} disabled={!project||disabled} onClick={()=>setting('ratio','4:3')}><Tv size={17}/><span>4:3 <small>标准</small></span>{project?.settings.ratio==='4:3'&&<Check size={12}/>}</button>
+          <button className={project?.settings.ratio==='9:16'?'active':''} disabled={!project||disabled} onClick={()=>setting('ratio','9:16')}><Smartphone size={16}/><span>9:16 <small>竖屏</small></span>{project?.settings.ratio==='9:16'&&<Check size={12}/>}</button>
+        </div>
+        <div className="transform-panel">
+          <div className="transform-header">
+            <span>位置大小</span>
+            <button type="button" className="transform-reset" title="重置位置与缩放" disabled={!project||disabled} onClick={()=>updateSettings({scale:100,uniformScale:true,scaleX:100,scaleY:100,posX:0,posY:0})}><RotateCcw size={13}/></button>
+          </div>
+          {project?.settings.uniformScale!==false?<>
+            <div className="transform-scale-row">
+              <span>缩放</span>
+              <input type="range" aria-label="画面缩放" min="10" max="400" step="1" value={Math.min(400,project?.settings.scale??100)} disabled={!project||disabled} style={{'--range-pct':`${((Math.min(400,project?.settings.scale??100)-10)/390)*100}%`}} onChange={e=>{const v=Math.max(10,Math.min(500,Number(e.target.value)||100));updateSettings({scale:v,scaleX:v,scaleY:v});}}/>
+              <div className="transform-pct-box"><NumericInput aria-label="缩放百分比" min={10} max={500} value={project?.settings.scale??100} disabled={!project||disabled} onCommit={v=>updateSettings({scale:v,scaleX:v,scaleY:v})}/><small>%</small></div>
+            </div>
+          </>:<>
+            <div className="transform-scale-row">
+              <span>水平</span>
+              <input type="range" aria-label="水平缩放" min="10" max="400" step="1" value={Math.min(400,project?.settings.scaleX??100)} disabled={!project||disabled} style={{'--range-pct':`${((Math.min(400,project?.settings.scaleX??100)-10)/390)*100}%`}} onChange={e=>setting('scaleX',Math.max(10,Math.min(500,Number(e.target.value)||100)))}/>
+              <div className="transform-pct-box"><NumericInput aria-label="水平缩放百分比" min={10} max={500} value={project?.settings.scaleX??100} disabled={!project||disabled} onCommit={v=>setting('scaleX',v)}/><small>%</small></div>
+            </div>
+            <div className="transform-scale-row">
+              <span>垂直</span>
+              <input type="range" aria-label="垂直缩放" min="10" max="400" step="1" value={Math.min(400,project?.settings.scaleY??100)} disabled={!project||disabled} style={{'--range-pct':`${((Math.min(400,project?.settings.scaleY??100)-10)/390)*100}%`}} onChange={e=>setting('scaleY',Math.max(10,Math.min(500,Number(e.target.value)||100)))}/>
+              <div className="transform-pct-box"><NumericInput aria-label="垂直缩放百分比" min={10} max={500} value={project?.settings.scaleY??100} disabled={!project||disabled} onCommit={v=>setting('scaleY',v)}/><small>%</small></div>
+            </div>
+          </>}
+          <div className="setting-row"><label htmlFor="uniform-scale">等比缩放</label><button id="uniform-scale" role="switch" aria-checked={project?.settings.uniformScale!==false} aria-label="等比缩放" className={`toggle ${project?.settings.uniformScale!==false?'on':''}`} disabled={!project||disabled} onClick={()=>{const next=project?.settings.uniformScale===false;if(next){const s=project?.settings.scaleX??project?.settings.scale??100;updateSettings({uniformScale:true,scale:s,scaleX:s,scaleY:s});}else{const s=project?.settings.scale??100;updateSettings({uniformScale:false,scaleX:project?.settings.scaleX??s,scaleY:project?.settings.scaleY??s});}}}><span/></button></div>
+          <div className="transform-pos-row">
+            <span>位置</span>
+            <label className="pos-input-box"><span>X</span><NumericInput aria-label="水平位置 X" min={-4000} max={4000} value={project?.settings.posX??0} disabled={!project||disabled} onCommit={v=>setting('posX',v)}/></label>
+            <label className="pos-input-box"><span>Y</span><NumericInput aria-label="垂直位置 Y" min={-4000} max={4000} value={project?.settings.posY??0} disabled={!project||disabled} onCommit={v=>setting('posY',v)}/></label>
+          </div>
+        </div>
         <div className="setting-row"><label htmlFor="black-bar">底部黑条</label><button id="black-bar" role="switch" aria-checked={Boolean(project?.settings.blackBar)} aria-label="底部黑条" className={`toggle ${project?.settings.blackBar?'on':''}`} disabled={!project||disabled} onClick={()=>setting('blackBar',!project.settings.blackBar)}><span/></button></div>
         {project?.settings.blackBar&&<div className="bar-height-row"><span>黑条高度</span><input type="number" aria-label="黑条高度" min="60" max="360" step="10" value={project.settings.barHeight} disabled={disabled} onChange={e=>setting('barHeight',Math.max(60,Math.min(360,Number(e.target.value)||60)))}/><small>px</small></div>}
         <div className="inspector-divider"/>
@@ -444,10 +553,10 @@ function App(){
         </div>
       </form>}
       {modal==='recent'&&<RecentProjects api={api} currentPath={savedPath} currentId={project?.id} tasks={projectTasks} onOpen={openRecentProject} onBrowse={openProject} onCancelTask={id=>api('cancelTool',id)} disabled={Boolean(busy)||exportState?.running}/>}
-      {modal==='assets'&&<><p className="modal-description">选择一个文件夹，或分别加入你的素材。</p><button className="folder-import-large" onClick={()=>{setModal(null);importFolder();}}><FolderInput size={24}/><span><strong>导入素材文件夹</strong><small>自动找到原片、配音和文案</small></span><ArrowRight size={18}/></button><div className="import-options">{[['source',Film,'原片视频','MP4 · MOV · MKV'],['voice',Music2,'解说配音','WAV · MP3 · M4A'],['script',FileText,'解说文案','Word · TXT · Markdown']].map(([kind,Icon,title,description])=><button key={kind} onClick={()=>{setModal(null);importFile(kind);}}><Icon size={21}/><strong>{title}</strong><small>{description}</small><Plus size={15}/></button>)}</div><button className="text-button demo-button" onClick={()=>{setModal(null);loadDemo();}}>打开《海棠依旧》第5集试剪示例 <ArrowRight size={13}/></button></>}
+      {modal==='assets'&&<><p className="modal-description">选择一个文件夹，或分别加入你的素材。</p><button className="folder-import-large" onClick={()=>{setModal(null);importFolder();}}><FolderInput size={24}/><span><strong>导入素材文件夹</strong><small>自动找到原片、配音和文案</small></span><ArrowRight size={18}/></button><div className="import-options">{[['source',Film,'原片视频（可多选）','MP4 · MOV · MKV'],['voice',Music2,'解说配音','WAV · MP3 · M4A'],['script',FileText,'解说文案','Word · TXT · Markdown']].map(([kind,Icon,title,description])=><button key={kind} onClick={()=>{setModal(null);importFile(kind);}}><Icon size={21}/><strong>{title}</strong><small>{description}</small><Plus size={15}/></button>)}</div><button className="text-button demo-button" onClick={()=>{setModal(null);loadDemo();}}>打开《海棠依旧》第5集试剪示例 <ArrowRight size={13}/></button></>}
       {modal==='script'&&<><div className="script-modal-meta"><span>{project?.script?.name||'尚未导入文案'}</span><button className="text-button" onClick={()=>importFile('script')}>更换文案 <FolderOpen size={13}/></button></div><div className="full-script">{project?.script?.text||'导入你的 Word 或文本文件，即可在这里对照文案剪辑。'}</div></>}
       {modal==='voice'&&<VoiceStudio embedded api={api} native={native} project={project} resetSeq={resetSeq} onProjectChange={p=>applyProjectUpdate(p,'change')} runTool={runTool} job={activeJob} notify={notice} onClose={()=>setModal(null)} onGoAgent={()=>setModal(null)} onGoEditor={()=>{setModal(null);setWorkspace('editor');}}/>}
-      {modal==='tools'&&<ToolsPanel onComplete={p=>applyProjectUpdate(p,'install')} replaceClipId={replaceClipId} onReplace={(candidate,posterUrl,targetId)=>{editClip({type:'replace',id:targetId||replaceClipId,start:candidate.start,posterUrl});setModal(null);}} api={api} project={project} initialTab={toolTab} job={activeJob} native={native} notify={notice} runTool={runTool} updateState={updateState} onUpdateState={setUpdateState} onChange={value=>{change(value);if(typeof value!=='function'){player.current?.pause();voicePlayer.current?.pause();setSelected(value.clips[0]?.id||null);setSourceTime(value.clips[0]?.start||0);}}} onPreview={segment=>{setModal(null);setMode('source');player.current?.pause();if(player.current)player.current.currentTime=segment.start;setSourceTime(segment.start);}}/>}
+      {modal==='tools'&&<ToolsPanel onComplete={p=>applyProjectUpdate(p,'install')} replaceClipId={replaceClipId} onReplace={(candidate,posterUrl,targetId)=>{editClip({type:'replace',id:targetId||replaceClipId,start:candidate.start,sourcePath:candidate.sourcePath,posterUrl});setModal(null);}} api={api} project={project} initialTab={toolTab} job={activeJob} native={native} notify={notice} runTool={runTool} updateState={updateState} onUpdateState={setUpdateState} onChange={value=>{change(value);if(typeof value!=='function'){player.current?.pause();voicePlayer.current?.pause();setSelected(value.clips[0]?.id||null);setSourceTime(value.clips[0]?.start||0);}}} onPreview={segment=>{setModal(null);if(segment?.sourcePath)setPreviewSourcePath(segment.sourcePath);setMode('source');player.current?.pause();if(player.current)player.current.currentTime=segment.start;setSourceTime(segment.start);}}/>}
     </section></div>}
   </div>;
 }

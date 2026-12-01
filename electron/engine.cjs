@@ -4,6 +4,7 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const {spawn, spawnSync} = require('node:child_process');
 const mammoth = require('mammoth');
+const {projectSources, clipSource, resolveVirtualTime, samePath} = require('./multi-source.cjs');
 
 const VIDEO = ['.mp4','.mov','.mkv','.webm','.avi','.m4v'];
 const AUDIO = ['.wav','.mp3','.m4a','.aac','.flac','.ogg'];
@@ -73,14 +74,17 @@ async function readScript(file) {
   return {path:file,name:path.basename(file),text};
 }
 async function poster(source,start,cacheDir,signal,width=960) {
+  const resolved=resolveVirtualTime(source,start);
+  const realSource=resolved.source||source;
+  const localStart=resolved.localTime;
   await fs.mkdir(cacheDir,{recursive:true});
   const w=Math.max(160,Math.min(1920,Math.round(Number(width)||960)));
   const suffix=w===960?'':`:w${w}`;
-  const key=crypto.createHash('sha1').update(`${source.path}:${source.size}:${source.mtimeMs||0}:${start}${suffix}`).digest('hex');
+  const key=crypto.createHash('sha1').update(`${realSource.path}:${realSource.size}:${realSource.mtimeMs||0}:${localStart}${suffix}`).digest('hex');
   const file=path.join(cacheDir,`${key}.jpg`);
   try {await fs.access(file);return file;}catch{}
-  await run(findTool('ffmpeg'),['-hide_banner','-loglevel','error','-y','-ss',String(Math.min(start,source.duration-.05)),
-    '-i',source.path,'-frames:v','1','-vf',`scale=${w}:-2`,'-q:v',w<=480?'4':'3',file],{timeout:20000,signal});
+  await run(findTool('ffmpeg'),['-hide_banner','-loglevel','error','-y','-ss',String(Math.min(localStart,realSource.duration-.05)),
+    '-i',realSource.path,'-frames:v','1','-vf',`scale=${w}:-2`,'-q:v',w<=480?'4':'3',file],{timeout:20000,signal});
   return file;
 }
 async function waveform(file) {
@@ -94,46 +98,112 @@ async function waveform(file) {
   }
   const max=Math.max(.001,...peaks);return peaks.map(p=>p/max);
 }
+function canvasSize(ratio) {
+  if (ratio === '9:16') return { width: 1080, height: 1920 };
+  if (ratio === '4:3') return { width: 1440, height: 1080 };
+  return { width: 1920, height: 1080 };
+}
 function freshProject() {
-  return {format:'yingxu-project',version:1,id:id(),name:'未命名项目',source:null,voice:null,script:null,clips:[],
-    settings:{ratio:'16:9',blackBar:true,barHeight:180,audio:'source'}};
+  return {format:'yingxu-project',version:1,id:id(),name:'未命名项目',source:null,sources:[],voice:null,script:null,clips:[],
+    settings:{ratio:'16:9',blackBar:true,barHeight:180,audio:'source',scale:100,uniformScale:true,scaleX:100,scaleY:100,posX:0,posY:0}};
+}
+function cleanMediaItem(item) {
+  if(!item||typeof item.path!=='string'||!path.isAbsolute(item.path)) throw new Error('素材路径无效。');
+  const next={...item};
+  delete next.url;
+  delete next.posterUrl;
+  return next;
 }
 function validateProject(input) {
   if(!input||input.format!=='yingxu-project'||input.version!==1) throw new Error('这不是可识别的映序项目文件。');
   const p=freshProject();p.id=typeof input.id==='string'?input.id:id();
   p.name=String(input.name||'未命名项目').slice(0,120);
-  for(const kind of ['source','voice','script']) if(input[kind]) {
-    if(typeof input[kind].path!=='string'||!path.isAbsolute(input[kind].path)) throw new Error('素材路径无效。');
-    p[kind]={...input[kind]};delete p[kind].url;delete p[kind].posterUrl;
+  if(Array.isArray(input.sources)&&input.sources.length) {
+    if(input.sources.length>50) throw new Error('原片数量过多（最多 50 个视频）。');
+    const seen=new Set();
+    for(const rawSource of input.sources) {
+      const cleaned=cleanMediaItem(rawSource);
+      const norm=path.normalize(cleaned.path).toLowerCase();
+      if(seen.has(norm))continue;
+      seen.add(norm);
+      p.sources.push(cleaned);
+    }
+  }
+  if(!p.sources.length&&input.source) {
+    p.sources.push(cleanMediaItem(input.source));
+  }
+  p.source=p.sources[0]||null;
+  for(const kind of ['voice','script']) if(input[kind]) {
+    p[kind]=cleanMediaItem(input[kind]);
   }
   if(!Array.isArray(input.clips)||input.clips.length>500) throw new Error('片段数量无效（最多 500 段）。');
   p.clips=input.clips.map(c=>{
+    const src=clipSource(p,c);
     if(!Number.isFinite(c.start)||!Number.isFinite(c.end)||c.start<0||c.end<=c.start||
-      !p.source||c.end>p.source.duration+.01) throw new Error('片段入点或出点超出了原片范围。');
-    return {id:typeof c.id==='string'?c.id:id(),start:c.start,end:c.end,label:String(c.label||'画面片段').slice(0,100),...(c.audioRole==='original'?{audioRole:'original'}:{}),...(c.matchId?{matchId:String(c.matchId).slice(0,100),weak:c.weak===true}:{})};
+      !src||c.end>src.duration+.01) throw new Error('片段入点或出点超出了原片范围。');
+    const sourcePath=c.sourcePath&&p.sources.some(s=>samePath(s.path,c.sourcePath))?clipSource(p,c).path:undefined;
+    return {id:typeof c.id==='string'?c.id:id(),start:c.start,end:c.end,label:String(c.label||'画面片段').slice(0,100),...(sourcePath?{sourcePath}:{}),...(c.audioRole==='original'?{audioRole:'original'}:{}),...(c.matchId?{matchId:String(c.matchId).slice(0,100),weak:c.weak===true}:{})};
   });
-  p.settings={ratio:input.settings?.ratio==='9:16'?'9:16':'16:9',blackBar:input.settings?.blackBar!==false,
+  const clampScale=(v,fallback=100)=>Math.max(10,Math.min(500,Math.round(Number(v)||fallback)));
+  const clampPos=v=>{const n=Math.round(Number(v));return Number.isFinite(n)?Math.max(-4000,Math.min(4000,n)):0;};
+  const rawScale=clampScale(input.settings?.scale,100);
+  const uniformScale=input.settings?.uniformScale!==false;
+  p.settings={
+    ratio:['9:16','4:3'].includes(input.settings?.ratio)?input.settings.ratio:'16:9',
+    blackBar:input.settings?.blackBar!==false,
     barHeight:Math.max(60,Math.min(360,Number(input.settings?.barHeight)||180)),
-    audio:['source','voice','story','mute'].includes(input.settings?.audio)?input.settings.audio:'source'};
+    audio:['source','voice','story','mute'].includes(input.settings?.audio)?input.settings.audio:'source',
+    scale:rawScale,
+    uniformScale,
+    scaleX:uniformScale?rawScale:clampScale(input.settings?.scaleX,rawScale),
+    scaleY:uniformScale?rawScale:clampScale(input.settings?.scaleY,rawScale),
+    posX:clampPos(input.settings?.posX),
+    posY:clampPos(input.settings?.posY),
+  };
   if(input.dialogueReport&&['requested','inserted','skipped'].every(k=>Number.isInteger(input.dialogueReport[k])&&input.dialogueReport[k]>=0&&input.dialogueReport[k]<=500)){
     p.dialogueReport=Object.fromEntries(['requested','inserted','skipped'].map(k=>[k,input.dialogueReport[k]]));
   }
   if(input.analysis){
     const {cleanTranscript}=require('./automation.cjs');
+    const totalSourcesDuration=p.sources.reduce((s,v)=>s+(Number(v.duration)||0),0)||(p.source?.duration||0);
+    const sourceAnalyses=Array.isArray(input.analysis.sources)?input.analysis.sources.map(item=>{
+      if(!item||typeof item.path!=='string')return null;
+      const matched=p.sources.find(s=>samePath(s.path,item.path));
+      if(!matched)return null;
+      const cleaned=cleanTranscript(item,matched);
+      return cleaned?{...cleaned,path:matched.path}:null;
+    }).filter(Boolean):[];
     const sourceIndex=input.analysis.sourceIndex&&typeof input.analysis.sourceIndex==='object'&&Array.isArray(input.analysis.sourceIndex.chapters)&&p.source
       ?{
         fingerprint:String(input.analysis.sourceIndex.fingerprint||'').slice(0,128),
         mode:String(input.analysis.sourceIndex.mode||'chapters').slice(0,40),
         model:String(input.analysis.sourceIndex.model||'').slice(0,120),
         createdAt:Number(input.analysis.sourceIndex.createdAt)||Date.now(),
-        chapters:input.analysis.sourceIndex.chapters.slice(0,120).filter(c=>c&&typeof c.summary==='string').map(c=>({
+        ...(Array.isArray(input.analysis.sourceIndex.sources)?{sources:input.analysis.sourceIndex.sources.slice(0,50).filter(s=>s&&typeof s.path==='string').map(s=>({
+          path:String(s.path),
+          name:String(s.name||path.basename(s.path)).slice(0,160),
+          duration:Number(s.duration)||0,
+          fingerprint:String(s.fingerprint||'').slice(0,128),
+          mode:String(s.mode||'chapters').slice(0,40),
+          chapters:(Array.isArray(s.chapters)?s.chapters:[]).slice(0,120).filter(c=>c&&typeof c.summary==='string').map(c=>({
+            start:Math.max(0,Number(c.start)||0),
+            end:Math.max(0,Math.min(Number(s.duration)||totalSourcesDuration,Number(c.end)||0)),
+            label:String(c.label||'').slice(0,80),
+            summary:String(c.summary||'').slice(0,4000),
+          })),
+        }))}:{}),
+        chapters:input.analysis.sourceIndex.chapters.slice(0,500).filter(c=>c&&typeof c.summary==='string').map(c=>({
           start:Math.max(0,Number(c.start)||0),
-          end:Math.max(0,Math.min(p.source.duration,Number(c.end)||0)),
+          end:Math.max(0,Math.min(totalSourcesDuration,Number(c.end)||0)),
           label:String(c.label||'').slice(0,80),
           summary:String(c.summary||'').slice(0,4000),
+          ...(Number.isInteger(c.sourceIndex)?{sourceIndex:c.sourceIndex}:{}),
+          ...(typeof c.sourcePath==='string'?{sourcePath:String(c.sourcePath)}:{}) ,
+          ...(typeof c.sourceName==='string'?{sourceName:String(c.sourceName).slice(0,160)}:{}) ,
         })),
       }:null;
-    p.analysis={source:cleanTranscript(input.analysis.source,p.source),voice:cleanTranscript(input.analysis.voice,p.voice),...(sourceIndex?{sourceIndex}:{})};
+    const primarySourceProxy=p.sources.length>1?{...p.source,duration:totalSourcesDuration}:p.source;
+    p.analysis={source:cleanTranscript(input.analysis.source,primarySourceProxy),...(sourceAnalyses.length?{sources:sourceAnalyses}:{}),voice:cleanTranscript(input.analysis.voice,p.voice),...(sourceIndex?{sourceIndex}:{})};
   }
   if(Array.isArray(input.agentMessages)){
     p.agentMessages=input.agentMessages.slice(-80)
@@ -145,8 +215,11 @@ function validateProject(input) {
       .map(r=>({id:String(r.id),text:String(r.text||'').slice(0,3000),scriptText:String(r.scriptText||'').slice(0,6000),voiceStart:r.voiceStart,voiceEnd:r.voiceEnd,
         speechStart:Number.isFinite(r.speechStart)?r.speechStart:r.voiceStart,speechEnd:Number.isFinite(r.speechEnd)?r.speechEnd:r.voiceEnd,
         boundaryMethod:r.boundaryMethod==='word-aligned'?'word-aligned':'segment-estimate',scriptAligned:r.scriptAligned===true,
-        candidates:(Array.isArray(r.candidates)?r.candidates:[]).slice(0,4).filter(c=>Number.isFinite(c.start)&&Number.isFinite(c.end)&&c.start>=0&&c.end>c.start&&c.end<=p.source.duration+.01)
-          .map(c=>({start:c.start,end:c.end,text:String(c.text||'').slice(0,4000),score:Math.max(0,Math.min(1,Number(c.score)||0)),method:['visual-index','semantic','fallback'].includes(c.method)?c.method:'dialogue'})),
+        candidates:(Array.isArray(r.candidates)?r.candidates:[]).slice(0,4).filter(c=>{
+          const cSrc=clipSource(p,c);
+          return Number.isFinite(c.start)&&Number.isFinite(c.end)&&c.start>=0&&c.end>c.start&&cSrc&&c.end<=cSrc.duration+.01;
+        })
+          .map(c=>({start:c.start,end:c.end,text:String(c.text||'').slice(0,4000),score:Math.max(0,Math.min(1,Number(c.score)||0)),method:['visual-index','semantic','fallback'].includes(c.method)?c.method:'dialogue',...(c.sourcePath&&p.sources.some(s=>samePath(s.path,c.sourcePath))?{sourcePath:clipSource(p,c).path,sourceName:clipSource(p,c).name}:{})})),
         selected:Number.isInteger(r.selected)&&r.selected>=0&&r.selected<4?r.selected:0,confirmed:r.confirmed===true,
         weak:r.weak===true,review:r.review?{index:Number(r.review.index),reason:String(r.review.reason||'').slice(0,1000)}:null}));
   }
@@ -154,17 +227,16 @@ function validateProject(input) {
 }
 async function importFolder(folder) {
   const files=(await fs.readdir(folder,{withFileTypes:true})).filter(d=>d.isFile()&&!d.name.startsWith('~$')&&!d.name.startsWith('.')).map(d=>path.join(folder,d.name));
-  const videoFiles=files.filter(f=>VIDEO.includes(path.extname(f).toLowerCase()));
+  const videoFiles=files.filter(f=>VIDEO.includes(path.extname(f).toLowerCase())).sort((a,b)=>path.basename(a).localeCompare(path.basename(b),'zh-Hans-CN',{numeric:true}));
   const audioFiles=files.filter(f=>AUDIO.includes(path.extname(f).toLowerCase()));
   const textFiles=files.filter(f=>TEXT.includes(path.extname(f).toLowerCase()));
   if(!videoFiles.length) throw new Error('此文件夹中没有找到视频。请选择直接存放原片的文件夹。');
-  const sizes=await Promise.all(videoFiles.map(async file=>({file,size:(await fs.stat(file)).size})));
-  sizes.sort((a,b)=>b.size-a.size);
   const p=freshProject();p.name=path.basename(folder);
-  p.source=await probe(sizes[0].file);
+  p.sources=await Promise.all(videoFiles.slice(0,50).map(f=>probe(f)));
+  p.source=p.sources[0];
   if(audioFiles.length) p.voice=await probe(audioFiles.find(f=>/配音|旁白/.test(f))||audioFiles[0]);
   if(textFiles.length) p.script=await readScript(textFiles.find(f=>path.extname(f)==='.docx')||textFiles[0]);
-  p.clips=[{id:id(),start:0,end:Math.min(15,p.source.duration),label:'片段 01'}];
+  p.clips=[{id:id(),start:0,end:Math.min(15,p.source.duration),label:'片段 01',...(p.sources.length>1?{sourcePath:p.source.path}:{})}];
   return p;
 }
 async function saveProject(input,file){
@@ -173,6 +245,7 @@ async function saveProject(input,file){
   const temp=file+'.'+id()+'.tmp';
   const savedAt=new Date().toISOString();
   for(const kind of ['source','voice'])if(p[kind])delete p[kind].peaks;
+  for(const src of p.sources)delete src.peaks;
   try{await fs.writeFile(temp,JSON.stringify({...p,savedAt},null,2),'utf8');await fs.rename(temp,file);}
   finally{await fs.rm(temp,{force:true});}
   return {path:file,savedAt};
@@ -195,22 +268,53 @@ async function exportVideo(raw,output,{signal,onProgress=()=>{}}={}) {
   const staging=path.join(path.dirname(output),`.yingxu-${id()}.mp4`);
   let elapsed=0;
   try {
-    const ratio=project.settings.ratio==='9:16';const w=ratio?1080:1920,h=ratio?1920:1080;
-    const vf=[`scale=${w}:${h}:force_original_aspect_ratio=decrease`,`pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:black`,'setsar=1','fps=30'];
-    if(project.settings.blackBar) vf.push(`drawbox=x=0:y=ih-${project.settings.barHeight}:w=iw:h=${project.settings.barHeight}:color=black:t=fill`);
+    const { width: w, height: h } = canvasSize(project.settings.ratio);
+    const { scale, uniformScale, scaleX, scaleY, posX, posY } = project.settings;
+    const sx = (uniformScale ? scale : scaleX) / 100;
+    const sy = (uniformScale ? scale : scaleY) / 100;
+    const isIdentity = Math.abs(sx - 1) < 1e-4 && Math.abs(sy - 1) < 1e-4 && posX === 0 && posY === 0;
+    const buildVf = src => {
+      let vf;
+      if (isIdentity) {
+        vf = [`scale=${w}:${h}:force_original_aspect_ratio=decrease`, `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:black`, 'setsar=1', 'fps=30'];
+      } else {
+        const srcW = Number(src?.width) || w;
+        const srcH = Number(src?.height) || h;
+        const fitScale = Math.min(w / srcW, h / srcH);
+        const scaledW = Math.max(2, Math.round((srcW * fitScale * sx) / 2) * 2);
+        const scaledH = Math.max(2, Math.round((srcH * fitScale * sy) / 2) * 2);
+        const cx = Math.round((w - scaledW) / 2 + posX);
+        const cy = Math.round((h - scaledH) / 2 - posY);
+        const vx0 = Math.max(0, cx), vy0 = Math.max(0, cy);
+        const vx1 = Math.min(w, cx + scaledW), vy1 = Math.min(h, cy + scaledH);
+        if (vx1 > vx0 && vy1 > vy0) {
+          vf = [
+            `scale=${scaledW}:${scaledH}`,
+            `crop=${vx1 - vx0}:${vy1 - vy0}:${vx0 - cx}:${vy0 - cy}`,
+            `pad=${w}:${h}:${vx0}:${vy0}:black`,
+            'setsar=1',
+            'fps=30',
+          ];
+        } else {
+          vf = [`scale=${w}:${h}`, 'drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill', 'setsar=1', 'fps=30'];
+        }
+      }
+      if(project.settings.blackBar) vf.push(`drawbox=x=0:y=ih-${project.settings.barHeight}:w=iw:h=${project.settings.barHeight}:color=black:t=fill`);
+      return vf;
+    };
     const sourceAudio=project.settings.audio==='source';
     for(let i=0;i<project.clips.length;i++) {
       if(signal?.aborted) throw new Error('已取消导出');
-      const c=project.clips[i],frames=Math.max(1,Math.round((c.end-c.start)*30)),duration=frames/30;
-      const args=['-hide_banner','-loglevel','error','-y','-ss',String(c.start),'-i',project.source.path];
+      const c=project.clips[i],clipSrc=clipSource(project,c),frames=Math.max(1,Math.round((c.end-c.start)*30)),duration=frames/30;
+      const args=['-hide_banner','-loglevel','error','-y','-ss',String(c.start),'-i',clipSrc.path];
       let partAudio=sourceAudio?'0:a:0':null;
       if(segmented){
         const part=plan[i];
-        if(part.kind==='source'&&project.source.hasAudio)partAudio='0:a:0';
+        if(part.kind==='source'&&clipSrc.hasAudio)partAudio='0:a:0';
         else if(part.kind==='voice'&&part.voiceStart<project.voice.duration){args.push('-ss',String(part.voiceStart),'-i',project.voice.path);partAudio='1:a:0';}
         else {args.push('-f','lavfi','-i','anullsrc=r=48000:cl=stereo');partAudio='1:a:0';}
-      }else if(sourceAudio&&!project.source.hasAudio){args.push('-f','lavfi','-i','anullsrc=r=48000:cl=stereo');partAudio='1:a:0';}
-      args.push('-t',String(duration),'-frames:v',String(frames),'-map','0:v:0','-vf',vf.join(','),'-c:v','libx264','-preset','veryfast','-crf','21','-pix_fmt','yuv420p');
+      }else if(sourceAudio&&!clipSrc.hasAudio){args.push('-f','lavfi','-i','anullsrc=r=48000:cl=stereo');partAudio='1:a:0';}
+      args.push('-t',String(duration),'-frames:v',String(frames),'-map','0:v:0','-vf',buildVf(clipSrc).join(','),'-c:v','libx264','-preset','veryfast','-crf','21','-pix_fmt','yuv420p');
       if(partAudio) args.push('-map',partAudio,'-af','apad','-c:a','aac','-ar','48000','-ac','2');
       else args.push('-an');
       args.push('-progress','pipe:1','-nostats',path.join(work,`part-${i}.mp4`));

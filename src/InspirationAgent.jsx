@@ -13,7 +13,7 @@ const WORD_COUNT_OPTIONS=[
 
 const scriptKeyOf=text=>{const s=String(text||'').trim();return `${s.length}:${s.slice(0,40)}:${s.slice(-40)}`;};
 
-export default function InspirationAgent({api,native,project,active=true,resetSeq=0,modelRefreshKey=1,voiceRefreshKey=1,onDraftChange,onImportSource,onProjectChange,onCompleteMatch,runTool,job,onDismissJob,notify,onOpenModelConfig,onOpenVoiceStudio}){
+export default function InspirationAgent({api,native,project,active=true,resetSeq=0,modelRefreshKey=1,voiceRefreshKey=1,onDraftChange,onImportSource,onRemoveSource,onReorderSource,onProjectChange,onCompleteMatch,runTool,job,onDismissJob,notify,onOpenModelConfig,onOpenVoiceStudio}){
   const [modelConfig,setModelConfig]=useState({baseUrl:'',model:'',hasKey:false,chatModels:[],chat:{baseUrl:'',model:'',hasKey:false}});
   const [promptState,setPromptState]=useState({selectedId:'',wordCount:'1800-2500',customWordCount:1800,presets:[]});
   const [promptName,setPromptName]=useState('');
@@ -38,10 +38,20 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
   activeProjectIdRef.current=project?.id||'';
 
   const disabled=Boolean(job?.running);
+  const sources=Array.isArray(project?.sources)&&project.sources.length?project.sources:(project?.source?[project.source]:[]);
+  const totalSourceDuration=sources.reduce((n,s)=>n+(Number(s.duration)||0),0);
+  const formatDur=sec=>{const s=Math.max(0,Math.round(sec||0)),h=Math.floor(s/3600),m=Math.floor(s/60)%60,r=s%60;return h?`${h}小时${m}分${r}秒`:`${Math.floor(s/60)}分${r}秒`;};
   const stats=useMemo(()=>parseScriptSummary(scriptText),[scriptText]);
   const voiceMatchesCurrentScript=Boolean(project?.voice?.scriptKey&&project.voice.scriptKey===scriptKeyOf(scriptText));
   const chaptersCount=project?.analysis?.sourceIndex?.chapters?.length||0;
   const dialogueCount=project?.analysis?.source?.segments?.length||0;
+  const indexedSources=project?.analysis?.sourceIndex?.sources;
+  const isSrcIndexed=src=>{
+    if(Array.isArray(indexedSources))return indexedSources.some(item=>item.path===src.path&&item.chapters?.length>0);
+    return sources.length===1&&chaptersCount>0;
+  };
+  const indexedCount=sources.filter(isSrcIndexed).length;
+  const allSourcesIndexed=sources.length>0&&indexedCount>=sources.length&&chaptersCount>0;
   const sourceIndexed=chaptersCount>0||dialogueCount>0;
   const activePreset=promptState.presets.find(p=>p.id===promptState.selectedId);
 
@@ -142,10 +152,10 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
   const promptWordSpec=useMemo(()=>extractWordCountFromPrompt(promptContent),[promptContent]);
 
   const buildIndex=async(force=false)=>{
-    if(!project?.source)return notify('请先上传或导入原片','error');
+    if(!sources.length)return notify('请先上传或导入原片','error');
     if(!modelConfig.baseUrl||!modelConfig.model)return notify('请先配置模型服务地址和模型名称','error');
     try{
-      const res=await runTool('正在为原片建立对话索引',()=>api('indexAgentSource',project,{
+      const res=await runTool(sources.length>1?`正在为 ${sources.length} 个原片建立对话索引`:'正在为原片建立对话索引',()=>api('indexAgentSource',project,{
         recognizeFirst,
         force,
       }));
@@ -153,13 +163,13 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
         onProjectChange(res.project);
         const c=res.sourceIndex?.chapters?.length||0;
         const d=res.project?.analysis?.source?.segments?.length||0;
-        notify(res.sourceIndex?.fromCache?`已加载缓存索引（${c} 段剧情 · ${d} 句对白），可直接对话创作`:`原片索引完成（${c} 段剧情 · ${d} 句对白），现在可以在对话框中创作了`);
+        notify(res.sourceIndex?.fromCache?`已加载缓存索引（${sources.length} 个视频 · ${c} 段剧情 · ${d} 句对白），可直接对话创作`:`原片索引完成（${res.sourceIndex?.sources?.length||sources.length} 个视频 · ${c} 段剧情 · ${d} 句对白），现在可以在对话框中创作了`);
       }
     }catch{}
   };
 
   const generateScript=async()=>{
-    if(!project?.source)return notify('请先上传或导入原片','error');
+    if(!sources.length)return notify('请先上传或导入原片','error');
     if(!promptContent.trim())return notify('请先选择或填写写作规范提示词模板','error');
     if(!modelConfig.baseUrl||!modelConfig.model)return notify('请先配置模型服务地址和模型名称','error');
     const chosenModel=activeChatOption?.name||'';
@@ -180,7 +190,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
   const sendMessage=async(overrideText)=>{
     const content=String(overrideText??chatInput).trim();
     if(!content)return;
-    if(!project?.source)return notify('请先上传或导入原片','error');
+    if(!sources.length)return notify('请先上传或导入原片','error');
     if(!sourceIndexed)return notify('请先点击上方「建立原片索引」，索引完成后即可连续对话创作','error');
     const chosenModel=activeChatOption?.name||'';
     const chatBase=(chosenModel&&chosenModel===modelConfig.chat?.model&&modelConfig.chat?.baseUrl)?modelConfig.chat.baseUrl:modelConfig.baseUrl;
@@ -270,7 +280,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
   };
 
   const oneClickMatch=async()=>{
-    if(!project?.source)return notify('请先上传原片','error');
+    if(!sources.length)return notify('请先上传原片','error');
     if(!scriptText.trim())return notify('请先创作或填写解说文案','error');
     if(!(useExistingVoice&&project?.voice)&&!ttsState.selectedPresetId){
       return notify('请先选择克隆音色，或在右侧勾选使用已有配音','error');
@@ -297,9 +307,10 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
   const dropSource=async e=>{
     e.preventDefault();
     e.stopPropagation();
-    const file=e.dataTransfer?.files?.[0];
-    if(!file||!native)return;
-    await onImportSource(window.yingxu.filePath(file));
+    const files=[...(e.dataTransfer?.files||[])];
+    if(!files.length||!native)return;
+    const paths=files.map(f=>window.yingxu.filePath(f)).filter(Boolean);
+    if(paths.length)await onImportSource(paths);
   };
 
   const renderSpecFields=()=><>
@@ -367,9 +378,6 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
         <h1 className="heading-with-tip">灵感 Agent<InfoTip place="right" text="流程：上传原片 → 一键建立全片剧情与对白索引 → 在对话框里多轮拆集、写稿、改稿 → 采用到右侧一键克隆配音并匹配画面。"/></h1>
       </div>
       <div className="studio-header-actions">
-        <span className={`service-pill ${(modelConfig.baseUrl&&modelConfig.model)||(modelConfig.chat?.baseUrl&&modelConfig.chat?.model)?'online':''}`}>
-          <i/>{activeChatOption&&activeChatOption.name!==modelConfig.model?`索引：${modelConfig.model||'未配'} · 对话：${activeChatOption.name}`:(modelConfig.model?`模型：${modelConfig.model}`:'尚未配置模型')}
-        </span>
         <button className="button secondary" onClick={onOpenModelConfig}><Settings2 size={14}/>模型配置</button>
         <button className="button secondary" onClick={onOpenVoiceStudio}><Mic size={14}/>声音克隆设置</button>
       </div>
@@ -383,33 +391,48 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
 
     <div className="studio-columns agent-columns">
       <div className="studio-card agent-chat-column">
-        <div className={`agent-source-box ${agentMode==='chat'&&chaptersCount>0?'has-index-ready':''}`}>
-          <div className="agent-source-main">
-            <div className="agent-source-meta">
-              <Film size={18}/>
-              <div>
-                <strong>{project?.source?project.source.name:'尚未上传原片'}</strong>
-                {project?.source&&<small>{`${Math.floor(project.source.duration/60)}分${Math.round(project.source.duration%60)}秒 · ${project.source.width}×${project.source.height}`}</small>}
+        <div className={`agent-source-box ${agentMode==='chat'&&allSourcesIndexed?'has-index-ready':''}`}>
+          <div className="agent-source-top">
+            <div className="agent-source-main">
+              <div className="agent-source-meta">
+                <Film size={18}/>
+                <div>
+                  <strong>{sources.length===0?'尚未上传原片':sources.length===1?sources[0].name:`已上传 ${sources.length} 个原片视频 · 共 ${formatDur(totalSourceDuration)}`}</strong>
+                  {sources.length===1&&<small>{`${formatDur(sources[0].duration)} · ${sources[0].width}×${sources[0].height}`}</small>}
+                </div>
               </div>
+              {agentMode==='chat'&&<div className={`inline-index-pill ${allSourcesIndexed?'is-ready':''}`}>
+                <Database size={13}/>
+                <span>{allSourcesIndexed?`已索引 ${sources.length>1?`${indexedCount}/${sources.length} 个视频 · `:''}${chaptersCount} 段 · ${dialogueCount} 句对白`:indexedCount>0?`已索引 ${indexedCount}/${sources.length} 个视频（新增视频待索引）`:dialogueCount>0?`已识别 ${dialogueCount} 句对白（待建画面索引）`:'未建立原片索引'}</span>
+                <InfoTip place="bottom" text={allSourcesIndexed?'同片索引已缓存复用，在下方直接对话无需重新看片。':'支持上传多个视频并依次建立完整剧情与对白索引；新增视频时会保留已缓存索引。'}/>
+              </div>}
             </div>
-            {agentMode==='chat'&&<div className={`inline-index-pill ${chaptersCount>0?'is-ready':''}`}>
-              <Database size={13}/>
-              <span>{chaptersCount>0?`已索引 ${chaptersCount} 段 · ${dialogueCount} 句对白`:dialogueCount>0?`已识别 ${dialogueCount} 句对白（待建画面索引）`:'未建立原片索引'}</span>
-              <InfoTip place="bottom" text={chaptersCount>0?'同片索引已缓存复用，在下方直接对话无需重新看片。':'建立原片画面与对白索引后，可在下方对话框自由对话（无前置提示词限制）。'}/>
-            </div>}
+            <div className="agent-source-actions">
+              <button className="button secondary compact-btn" onClick={()=>onImportSource()} disabled={!native||disabled} title="支持多选或分批添加多个原片视频"><FolderOpen size={14}/>{sources.length?'添加视频':'上传原片'}</button>
+              {agentMode==='chat'&&<>
+                <label className="studio-checkbox compact-check" title="提取原片真实人声对白时间轴">
+                  <input type="checkbox" checked={recognizeFirst} onChange={e=>setRecognizeFirst(e.target.checked)} disabled={disabled}/>
+                  <span>含对白索引</span>
+                </label>
+                <button className={`button compact-btn ${allSourcesIndexed?'secondary':'primary'}`} onClick={()=>buildIndex(allSourcesIndexed)} disabled={!native||disabled||!sources.length}>
+                  {allSourcesIndexed?<><RefreshCw size={13}/>重新索引</>:indexedCount>0?<><RefreshCw size={13}/>补充索引</>:<><Sparkles size={13}/>建立原片索引</>}
+                </button>
+              </>}
+            </div>
           </div>
-          <div className="agent-source-actions">
-            <button className="button secondary compact-btn" onClick={()=>onImportSource()} disabled={!native||disabled}><FolderOpen size={14}/>{project?.source?'更换原片':'上传原片'}</button>
-            {agentMode==='chat'&&<>
-              <label className="studio-checkbox compact-check" title="提取原片真实人声对白时间轴">
-                <input type="checkbox" checked={recognizeFirst} onChange={e=>setRecognizeFirst(e.target.checked)} disabled={disabled}/>
-                <span>含对白索引</span>
-              </label>
-              <button className={`button compact-btn ${chaptersCount>0?'secondary':'primary'}`} onClick={()=>buildIndex(chaptersCount>0)} disabled={!native||disabled||!project?.source}>
-                {chaptersCount>0?<><RefreshCw size={13}/>重新索引</>:<><Sparkles size={13}/>建立原片索引</>}
-              </button>
-            </>}
-          </div>
+          {sources.length>0&&<div className="agent-source-list">
+            {sources.map((src,idx)=><div key={src.path} className={`agent-source-chip ${agentMode==='chat'&&isSrcIndexed(src)?'indexed':''}`}>
+              <span className="chip-index">{idx+1}</span>
+              <span className="chip-name" title={src.path}>{src.name}</span>
+              <small>{formatDur(src.duration)}</small>
+              {agentMode==='chat'&&isSrcIndexed(src)&&<i className="chip-done" title="已建立剧情索引"/>}
+              {sources.length>1&&<div className="chip-move">
+                <button type="button" title="上移顺序" aria-label={`上移 ${src.name}`} disabled={!native||disabled||idx===0} onClick={()=>onReorderSource?.(idx,idx-1)}><ChevronUp size={12}/></button>
+                <button type="button" title="下移顺序" aria-label={`下移 ${src.name}`} disabled={!native||disabled||idx===sources.length-1} onClick={()=>onReorderSource?.(idx,idx+1)}><ChevronDown size={12}/></button>
+              </div>}
+              <button type="button" className="chip-remove" title="移除此视频" aria-label={`移除 ${src.name}`} disabled={!native||disabled} onClick={()=>onRemoveSource?.(src.path)}><X size={12}/></button>
+            </div>)}
+          </div>}
         </div>
 
         <div className="agent-mode-bar">
@@ -442,7 +465,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
                 type="button"
                 className="button primary oneclick-cta"
                 onClick={generateScript}
-                disabled={!native||disabled||!project?.source}
+                disabled={!native||disabled||!sources.length}
                 title="直接按原片和当前写作规范自动生成完整文案并填入右侧文案区"
               >
                 <Sparkles size={15}/>看片自动创作文案
@@ -548,7 +571,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
           <div className="studio-footer-actions">
             <InfoTip place="top" text={useExistingVoice&&project?.voice?(voiceMatchesCurrentScript?'当前文案已生成过配音，点击「一键匹配画面」将跳过重新配音并从断点续跑。':'已勾选复用项目当前配音，将直接识别并进入主页时间线。'):'将自动保存文案 → IndexTTS 合成旁白配音 → 语音识别与 AI 画面匹配 → 进入主页时间线。'}/>
             <button className="button secondary" onClick={applyScriptToProject} disabled={!native||disabled||!scriptText.trim()}><FileText size={14}/>仅写入项目文案</button>
-            <button className="button primary oneclick-cta" onClick={oneClickMatch} disabled={!native||disabled||!project?.source||!scriptText.trim()}>
+            <button className="button primary oneclick-cta" onClick={oneClickMatch} disabled={!native||disabled||!sources.length||!scriptText.trim()}>
               <Wand2 size={16}/>一键匹配画面
             </button>
           </div>

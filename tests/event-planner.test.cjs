@@ -236,3 +236,56 @@ test('single-group location JSON failure falls back to dialogue/scene candidates
   assert.equal(rows[0].candidates[0].start,5);
   assert.equal(rows[1].candidates[0].start,18);
 });
+
+test('silent gaps are indexed for action/b-roll lookup and long scenes sample denser frames',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-dense-silent-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const source=path.join(root,'source.mp4'),voice=path.join(root,'voice.wav');
+  await fs.writeFile(source,'source');await fs.writeFile(voice,'voice');
+  await fs.writeFile(path.join(root,`scene-cuts-2-${await a.fingerprint(source)}.json`),JSON.stringify([{id:0,start:0,end:22},{id:1,start:80,end:100}]));
+  const project={source:{path:source,duration:100},voice:{path:voice,duration:2},script:{text:'战斗炮火'},analysis:{source:{model:'small',segments:[{start:5,end:8,text:'开会'}]},voice:{model:'small'}}};
+  const rows=[{text:'加贺号防空火力网。',scriptText:'战斗炮火',voiceStart:0,voiceEnd:2,candidates:[]}];
+  let locationPrompt='',sampledCount=0;
+  t.mock.method(s,'contact',async(_project,frames)=>{sampledCount=frames.length;return {type:'image_url',image_url:{url:'data:image/jpeg;base64,test'}};});
+  t.mock.method(a,'chat',async(_config,messages)=>{
+    const content=messages[0].content,text=typeof content==='string'?content:content[0].text;
+    if(text.startsWith('你是影视解说剪辑师。先按')){locationPrompt=text;return '{"groups":[{"id":0,"ranges":[{"start":80,"end":100}]}]}';}
+    return '{"results":[{"id":0,"start":85,"confidence":"high","reason":"画面中出现防空火力"}]}';
+  });
+  await planRows(project,rows,{baseUrl:'https://example.invalid',model:'test'},root);
+  assert.match(locationPrompt,/无对白动作\/空镜区间/);
+  assert.equal(sampledCount,5,'long >16s scenes should receive 5 frame samples');
+});
+
+test('original dialogue anchor brackets keep silent action scenes in-sequence instead of jumping to later dialogue mentions',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-anchor-bracket-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const source=path.join(root,'source.mp4'),voice=path.join(root,'voice.wav');
+  await fs.writeFile(source,'source');await fs.writeFile(voice,'voice');
+  await fs.writeFile(path.join(root,`scene-cuts-2-${await a.fingerprint(source)}.json`),JSON.stringify([
+    {id:0,start:150,end:155},{id:1,start:155,end:185},{id:2,start:185,end:200},{id:3,start:720,end:740}
+  ]));
+  const scriptText='原画：\n吴海文：“中国空军没有俘虏。”\n随着一声枪响，吴海文结束了自己的生命。\n原画：\n日军军官：“这才是真正的勇士。”';
+  const project={
+    source:{path:source,duration:800,hasAudio:true},
+    voice:{path:voice,duration:2},
+    script:{text:scriptText},
+    analysis:{
+      source:{model:'small',segments:[{start:150.7,end:154.5,text:'中国空军我们也有服务'},{start:724,end:730,text:'吴海文牺牲了不过是自杀'}]},
+      voice:{model:'small'}
+    }
+  };
+  const rows=[{text:'随着一声枪响，吴海文结束了自己的生命。',scriptText:'随着一声枪响，吴海文结束了自己的生命。',voiceStart:0,voiceEnd:2,candidates:[]}];
+  const aiDialogueHits=new Map([[0,{start:150.6,end:154.7}],[2,{start:185.4,end:198.1}]]);
+  let inspectedTimes=[];
+  t.mock.method(s,'contact',async(_project,frames)=>{inspectedTimes=frames.map(f=>f.time);return {type:'image_url',image_url:{url:'data:image/jpeg;base64,test'}};});
+  t.mock.method(a,'chat',async(_config,messages)=>{
+    const content=messages[0].content,text=typeof content==='string'?content:content[0].text;
+    if(text.startsWith('你是影视解说剪辑师。先按'))return '{"groups":[{"id":0,"ranges":[{"start":720,"end":740}]}]}';
+    return '{"results":[{"id":0,"start":166,"confidence":"high","reason":"截图中正在开枪倒地"}]}';
+  });
+  await planRows(project,rows,{baseUrl:'https://example.invalid',model:'test'},root,{aiDialogueHits});
+  assert.ok(inspectedTimes.some(t=>t>=155&&t<=185),'anchor bracket must bring the 155-185 action scene into visual review');
+  assert.ok(inspectedTimes.every(t=>t<700),'must not feed unrelated 720s dialogue talk when anchor bracket exists');
+  assert.equal(rows[0].candidates[0].start,166);
+});

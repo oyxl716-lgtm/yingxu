@@ -1,6 +1,8 @@
 const fs=require('node:fs/promises'),path=require('node:path'),crypto=require('node:crypto');
 const engine=require('./engine.cjs');
+const defaultPoster=engine.poster;
 const {ModelJsonError,requestJson,integer}=require('./model-json.cjs');
+const {resolveVirtualTime,sourceBoundEnd}=require('./multi-source.cjs');
 const ALGORITHM=2;
 function sceneRecords(value,batch){
   if(!Array.isArray(value?.scenes)||value.scenes.length!==batch.length)return;
@@ -11,6 +13,28 @@ function sceneRecords(value,batch){
 }
 async function contact(project,frames,cacheDir,options={}){
   const a=require('./automation.cjs');
+  await fs.mkdir(cacheDir,{recursive:true});
+  const virtualEntries=project.source?._virtualSources;
+  const isVirtualMulti=Array.isArray(virtualEntries)&&virtualEntries.length>0;
+  const mappedFrames=isVirtualMulti
+    ?frames.map(f=>{const hit=resolveVirtualTime(project.source,f.time);return {videoPath:hit.source.path,time:hit.localTime,label:f.label};})
+    :frames.map(f=>({time:f.time,label:f.label}));
+  const keyPayload=isVirtualMulti
+    ?[3,virtualEntries.map(e=>[e.source.path,e.source.size||0,e.source.mtimeMs||0]),mappedFrames.map(f=>[f.videoPath,Number((f.time||0).toFixed(3)),f.label])]
+    :[2,project.source?.path,project.source?.size||0,project.source?.mtimeMs||0,frames.map(f=>[Number((f.time||0).toFixed(3)),f.label])];
+  const directKey=crypto.createHash('sha256').update(JSON.stringify(keyPayload)).digest('hex');
+  const directOutput=path.join(cacheDir,`sheet-v2-${directKey}.jpg`);
+  if(engine.poster===defaultPoster&&frames.length>=2&&project.source?.path){
+    let hasCached=false;
+    try{await fs.access(directOutput);hasCached=true;}catch{}
+    if(hasCached)return {type:'image_url',image_url:{url:'data:image/jpeg;base64,'+(await fs.readFile(directOutput)).toString('base64')}};
+    try{
+      await a.worker({action:'sheet',...(isVirtualMulti?{}:{videoPath:project.source.path}),frames:mappedFrames,output:directOutput},{signal:options.signal});
+      return {type:'image_url',image_url:{url:'data:image/jpeg;base64,'+(await fs.readFile(directOutput)).toString('base64')}};
+    }catch(err){
+      if(options.signal?.aborted||err?.message==='已取消任务')throw err;
+    }
+  }
   const {concurrent}=require('./concurrent.cjs');
   const images=await concurrent(frames,async(frame,_i,taskSignal)=>{
     const file=await engine.poster(project.source,frame.time,cacheDir,taskSignal,480);
@@ -118,7 +142,8 @@ async function reviewEvent(project,row,config,cacheDir,{signal,allowRefine=true}
   }});
   if(allowRefine&&answer.index>=0&&Number.isFinite(answer.start)){
     const c=candidates[answer.index],length=row.voiceEnd-row.voiceStart;
-    const start=Math.round(Math.max(0,Math.min(project.source.duration-length,answer.start))*30)/30;
+    const entry=resolveVirtualTime(project.source,c.start);
+    const start=Math.round(Math.max(entry.offset,Math.min(entry.end-length,answer.start))*30)/30;
     if(Math.abs(start-c.start)>1/30&&Math.abs(start-c.start)<=Math.min(5,length)){
       const refined={...c,start,end:start+length};
       const checked=await reviewEvent(project,{...row,candidates:[refined]},config,cacheDir,{signal,allowRefine:false});

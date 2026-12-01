@@ -6,7 +6,8 @@ const path=require('node:path');
 
 const {promptStore}=require('../electron/prompt-presets.cjs');
 const {ttsService,extractNarrationChunks,atempoFilters}=require('../electron/tts-service.cjs');
-const {isGoogleOfficial,stripFences,extractWordCountSpec,resolveEffectiveWordCount,applyTemplatePlaceholders,generateScript,indexSource,buildChatSystemPrompt,chatWithIndex}=require('../electron/script-writer.cjs');
+const {isGoogleOfficial,stripFences,extractWordCountSpec,resolveEffectiveWordCount,applyTemplatePlaceholders,generateScript,indexSource,indexSources,buildChatSystemPrompt,chatWithIndex}=require('../electron/script-writer.cjs');
+const {virtualizeProject,demapVirtualResult}=require('../electron/multi-source.cjs');
 const {concurrent}=require('../electron/concurrent.cjs');
 const automation=require('../electron/automation.cjs');
 
@@ -38,6 +39,14 @@ test('promptStore stores only user prompts with save, select, and delete',async(
     const afterDelete=await store.remove(id1);
     assert.equal(afterDelete.presets.length,1);
     assert.equal(afterDelete.selectedId,afterDelete.presets[0].id);
+
+    const seeded=promptStore(path.join(dir,'seeded.json'),{defaultPresetsFile:path.join(__dirname,'../electron/default-prompt-presets.json')});
+    const seededList=await seeded.list();
+    assert.equal(seededList.presets.length,4);
+    assert.deepEqual(seededList.presets.map(p=>p.name),['电视剧解说开头','电视剧原片开头','电视剧分集','影视解说']);
+    await seeded.remove(seededList.presets[0].id);
+    const afterSeededDelete=await seeded.list();
+    assert.equal(afterSeededDelete.presets.length,3,'deleted built-in preset stays dismissed');
   }finally{
     await fs.rm(dir,{recursive:true,force:true});
   }
@@ -383,8 +392,84 @@ test('sheet stdio daemon handles Chinese file paths without UTF-8/GBK mojibake',
     assert.equal(res.path,sheet);
     const stat=await fs.stat(sheet);
     assert.ok(stat.size>100);
+
+    const video=path.join(dir,'测试视频.mp4');
+    await engine.run(engine.findTool('ffmpeg'),['-hide_banner','-loglevel','error','-y','-f','lavfi','-i','color=c=blue:s=320x180:r=30:d=2','-c:v','libx264','-pix_fmt','yuv420p',video]);
+    const sceneIndex=require('../electron/scene-index.cjs');
+    const source=await engine.probe(video);
+    const pyavRes=await sceneIndex.contact({source},[{time:0.2,label:'S0'},{time:1.2,label:'S1'}],dir);
+    assert.match(pyavRes.image_url.url,/^data:image\/jpeg;base64,/);
   }finally{
     automation.closeSheetWorker();
     await fs.rm(root,{recursive:true,force:true});
+  }
+});
+
+test('multi-video indexSources caches per video, builds unified prompt, and maps virtual matches back to sources',async()=>{
+  const engine=require('../electron/engine.cjs');
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-multi-index-'));
+  try{
+    const fakePoster=path.join(dir,'frame.jpg');
+    await fs.writeFile(fakePoster,Buffer.from([0xff,0xd8,0xff,0xd9]));
+    const origPoster=engine.poster;
+    engine.poster=async()=>fakePoster;
+    try{
+      const src1={path:path.join(dir,'ep20.mp4'),name:'ep20.mp4',duration:60,size:1001,hasAudio:true};
+      const src2={path:path.join(dir,'ep21.mp4'),name:'ep21.mp4',duration:80,size:1002,hasAudio:true};
+      const a1={path:src1.path,duration:60,fingerprint:'fp1',segments:[{start:10,end:14,text:'第一集准备行动',words:[{start:10,end:14,text:'第一集准备行动'}]}]};
+      const a2={path:src2.path,duration:80,fingerprint:'fp2',segments:[{start:20,end:25,text:'第二集秘密会面',words:[{start:20,end:25,text:'第二集秘密会面'}]}]};
+      const config={baseUrl:'https://api.openlux.ai/v1',model:'gemini-3-flash-preview',apiKey:'sk-test'};
+      let calls=0;
+      const idx1=await indexSources({
+        sources:[src1],
+        analysesByPath:[a1],
+        config,
+        cacheDir:dir,
+        workerImpl:async({output})=>{await fs.writeFile(output,Buffer.from([0xff,0xd8,0xff,0xd9]));},
+        chatImpl:async()=>{calls++;return '第20集准备行动。';},
+      });
+      assert.equal(idx1.sources.length,1);
+      assert.equal(calls,1);
+
+      const idx2=await indexSources({
+        sources:[src1,src2],
+        analysesByPath:[a1,a2],
+        config,
+        cacheDir:dir,
+        workerImpl:async({output})=>{await fs.writeFile(output,Buffer.from([0xff,0xd8,0xff,0xd9]));},
+        chatImpl:async()=>{calls++;return '第21集秘密会面。';},
+      });
+      assert.equal(idx2.sources.length,2);
+      assert.equal(idx2.chapters.length,2);
+      assert.equal(idx2.chapters[0].sourcePath,src1.path);
+      assert.equal(idx2.chapters[1].sourcePath,src2.path);
+      assert.equal(calls,2,'reuses cached index for src1 and only indexes src2');
+
+      const sys=buildChatSystemPrompt({sources:[src1,src2],analysesByPath:[a1,a2],sourceIndex:idx2,latestUserMessage:'总结两集'});
+      assert.ok(sys.includes('共 2 个视频'));
+      assert.ok(sys.includes('ep20'));
+      assert.ok(sys.includes('ep21'));
+      assert.ok(sys.includes('第一集准备行动'));
+      assert.ok(sys.includes('第二集秘密会面'));
+
+      const p=engine.freshProject();
+      p.sources=[src1,src2];p.source=src1;
+      p.voice={path:path.join(dir,'voice.wav'),name:'voice.wav',duration:6};
+      p.analysis={sources:[a1,a2],voice:{duration:6,segments:[{start:0,end:3,text:'他们准备行动',words:[{start:0,end:3,text:'他们准备行动'}]},{start:3,end:6,text:'随后秘密会面',words:[{start:3,end:6,text:'随后秘密会面'}]}]}};
+      const {virtualProject,isMulti}=virtualizeProject(p);
+      assert.equal(isMulti,true);
+      assert.equal(virtualProject.source.duration,140);
+      assert.equal(virtualProject.analysis.source.segments[1].start,80,'ep21 dialogue shifted by ep20 duration 60s');
+      const matched=await automation.autoTimeline(virtualProject);
+      const finalProject=demapVirtualResult(p,matched.project);
+      assert.equal(finalProject.clips.length,2);
+      assert.equal(finalProject.clips[0].sourcePath,src1.path);
+      assert.equal(finalProject.clips[1].sourcePath,src2.path);
+      assert.ok(finalProject.clips[1].start<60,'demapped to local ep21 timestamp');
+    }finally{
+      engine.poster=origPoster;
+    }
+  }finally{
+    await fs.rm(dir,{recursive:true,force:true});
   }
 });

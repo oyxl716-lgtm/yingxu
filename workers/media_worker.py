@@ -87,6 +87,8 @@ def transcribe(req):
     file=Path(req['path']);duration=float(req['duration'])
     emit('progress',progress=0,label='正在加载本地识别模型')
     device=req.get('device','auto')
+    checkpoint_path=Path(req['checkpointPath']) if req.get('checkpointPath') else None
+    offset=float(req.get('offset') or 0)
     def run_with(target):
         compute='int8_float16' if target=='cuda' else 'int8'
         kwargs=dict(device=target,compute_type=compute)
@@ -95,10 +97,27 @@ def transcribe(req):
         segments,_=model.transcribe(str(file),language='zh',beam_size=5,word_timestamps=True,
             vad_filter=False,condition_on_previous_text=False)
         rows=[]
-        for segment in segments:
-            rows.append(dict(start=round(segment.start,3),end=round(min(duration,segment.end),3),text=segment.text.strip(),
-                words=[dict(start=round(w.start,3),end=round(w.end,3),text=w.word) for w in segment.words or []]))
-            emit('progress',progress=min(.99,segment.end/max(.01,duration)),label=f'已识别 {int(segment.end)//60:02}:{int(segment.end)%60:02}')
+        cp=None
+        if checkpoint_path and target=='cuda' and offset==0:
+            checkpoint_path.parent.mkdir(parents=True,exist_ok=True)
+            cp=checkpoint_path.open('w',encoding='utf-8')
+        try:
+            for segment in segments:
+                row=dict(start=round(segment.start+offset,3),end=round(min(duration,segment.end+offset),3),text=segment.text.strip(),
+                    words=[dict(start=round(w.start+offset,3),end=round(w.end+offset,3),text=w.word) for w in segment.words or []])
+                rows.append(row)
+                if cp:
+                    cp.write(json.dumps(row,ensure_ascii=False)+'\n')
+                    cp.flush()
+                prog=min(.99,(segment.end+offset)/max(.01,duration))
+                sec_done=int(segment.end+offset)
+                emit('progress',progress=prog,label=f'已识别 {sec_done//60:02}:{sec_done%60:02}')
+            if cp:
+                cp.write(json.dumps(dict(__complete__=True),ensure_ascii=False)+'\n')
+                cp.flush()
+        finally:
+            if cp:
+                cp.close()
         return dict(segments=rows,model=name,device=target)
 
     if device=='cuda':
@@ -134,14 +153,47 @@ def scenes(req):
 
 def sheet(req):
     from PIL import Image,ImageDraw,ImageFont
-    frames=req['frames'];columns=min(4,len(frames));w,h=384,216;label=30
+    frames=req['frames'];columns=min(4,max(1,len(frames)));w,h=480,270;label=34
     image=Image.new('RGB',(columns*w,((len(frames)+columns-1)//columns)*(h+label)),'#111111')
     draw=ImageDraw.Draw(image)
-    font=ImageFont.truetype('C:/Windows/Fonts/msyh.ttc',16) if os.name=='nt' else ImageFont.load_default()
-    for i,frame in enumerate(frames):
-        x=i%columns*w;y=i//columns*(h+label)
-        with Image.open(frame['path']) as source:image.paste(source.resize((w,h)),(x,y))
-        draw.text((x+6,y+h+4),str(frame['label']),fill='white',font=font)
+    font=ImageFont.truetype('C:/Windows/Fonts/msyh.ttc',18) if os.name=='nt' else ImageFont.load_default()
+    video_path=req.get('videoPath')
+    containers={}
+    try:
+        for i,frame in enumerate(frames):
+            x=i%columns*w;y=i//columns*(h+label)
+            if frame.get('path'):
+                with Image.open(frame['path']) as source:
+                    image.paste(source.resize((w,h)),(x,y))
+            else:
+                vp=frame.get('videoPath') or video_path
+                if not vp:
+                    raise RuntimeError('Missing videoPath for frame decode')
+                vp_key=str(vp)
+                if vp_key not in containers:
+                    import av
+                    c=av.open(vp_key)
+                    st=c.streams.video[0]
+                    st.thread_type='AUTO'
+                    containers[vp_key]=(c,st)
+                container,stream=containers[vp_key]
+                target_t=max(0.0,float(frame.get('time') or 0.0))
+                pts=int(target_t/float(stream.time_base))
+                container.seek(pts,any_frame=False,backward=True,stream=stream)
+                picked=None
+                for dec in container.decode(stream):
+                    picked=dec
+                    if dec.time is None or dec.time>=target_t-0.04:
+                        break
+                if picked is not None:
+                    pil_img=picked.to_image()
+                    image.paste(pil_img.resize((w,h)),(x,y))
+            draw.text((x+6,y+h+5),str(frame.get('label','')),fill='white',font=font)
+    finally:
+        for c,_st in containers.values():
+            try:c.close()
+            except Exception:pass
+    Path(req['output']).parent.mkdir(parents=True,exist_ok=True)
     image.save(req['output'],quality=88)
     return dict(path=req['output'])
 
@@ -162,33 +214,56 @@ def draft(req):
         safe=''.join(c if c not in '<>:"/\\|?*' else '_' for c in project['name']).strip('. ')[:70] or '映序项目'
         name=f'{safe}_映序_{stamp}_{uuid.uuid4().hex[:4]}'
     dest=root/name
-    fps=30;portrait=project['settings']['ratio']=='9:16';width,height=(1080,1920) if portrait else (1920,1080)
+    fps=30
+    ratio=project['settings'].get('ratio','16:9')
+    if ratio=='9:16':width,height=1080,1920
+    elif ratio=='4:3':width,height=1440,1080
+    else:width,height=1920,1080
+    uniform=project['settings'].get('uniformScale',True) is not False
+    base_scale=float(project['settings'].get('scale',100) or 100)
+    sx=(base_scale if uniform else float(project['settings'].get('scaleX',base_scale) or base_scale))/100.0
+    sy=(base_scale if uniform else float(project['settings'].get('scaleY',base_scale) or base_scale))/100.0
+    tx=float(project['settings'].get('posX',0) or 0)/(width/2.0)
+    ty=float(project['settings'].get('posY',0) or 0)/(height/2.0)
+    has_clip_transform=abs(sx-1.0)>1e-4 or abs(sy-1.0)>1e-4 or abs(tx)>1e-5 or abs(ty)>1e-5
     script=jy.DraftFolder(str(root)).create_draft(name,width,height,fps)
     def us(seconds):return round(seconds*1e6)
     def tr(start,duration):return jy.Timerange(us(start),us(start+duration)-us(start))
     script.add_track(jy.TrackType.video,'原片画面',absolute_index=0)
     script.add_track(jy.TrackType.audio,'独立声音',absolute_index=0)
-    source=jy.VideoMaterial(project['source']['path'])
+    source_list=project.get('sources') or ([project['source']] if project.get('source') else [])
+    source_meta={os.path.normcase(os.path.normpath(s['path'])):s for s in source_list if s.get('path')}
+    materials={}
+    def get_video_material(clip):
+        sp=clip.get('sourcePath') or project['source']['path']
+        key=os.path.normcase(os.path.normpath(sp))
+        if key not in materials:
+            materials[key]=jy.VideoMaterial(sp)
+        return sp,source_meta.get(key,project['source']),materials[key]
     audio=project['settings']['audio'];cursor=0;cursor_frames=0;voice_frames=0
     segmented=audio=='story' or audio=='voice' and any(c.get('audioRole')=='original' for c in project['clips'])
     voice=jy.AudioMaterial(project['voice']['path']) if segmented and project.get('voice') else None
     if audio=='story':script.add_track(jy.TrackType.audio,'原片对白',absolute_index=1)
     try:
         for i,clip in enumerate(project['clips']):
+            src_path,src_info,source=get_video_material(clip)
             frames=max(1,int((clip['end']-clip['start'])*fps+0.5))
             start_us=round(cursor_frames*1e6/fps);end_us=round((cursor_frames+frames)*1e6/fps)
             seg_dur=end_us-start_us
             source_us=round(int(clip['start']*fps+0.5)*1e6/fps)
             if source_us>=source.duration:source_us=max(0,source.duration-1)
             v_dur=min(seg_dur,source.duration-source_us)
-            script.add_segment(jy.VideoSegment(source,jy.Timerange(start_us,v_dur),source_timerange=jy.Timerange(source_us,v_dur),
-                volume=1 if audio=='source' else 0),'原片画面')
+            clip_cfg=jy.ClipSettings(scale_x=sx,scale_y=sy,transform_x=tx,transform_y=ty) if has_clip_transform else None
+            vseg=jy.VideoSegment(source,jy.Timerange(start_us,v_dur),source_timerange=jy.Timerange(source_us,v_dur),
+                volume=1 if audio=='source' else 0,clip_settings=clip_cfg)
+            vseg.uniform_scale=uniform
+            script.add_segment(vseg,'原片画面')
             original=clip.get('audioRole')=='original'
-            if audio=='story' and original and project['source'].get('hasAudio'):
+            if audio=='story' and original and src_info.get('hasAudio'):
                 media=dest/'素材';media.mkdir(exist_ok=True)
                 sound=media/f'原片对白-{i+1:03d}.wav'
                 subprocess.run([req['ffmpeg'],'-hide_banner','-loglevel','error','-y','-ss',str(clip['start']),
-                    '-i',project['source']['path'],'-vn','-af','apad','-t',str(frames/fps+0.015),'-c:a','pcm_s16le','-ar','48000','-ac','2',str(sound)],
+                    '-i',src_path,'-vn','-af','apad','-t',str(frames/fps+0.015),'-c:a','pcm_s16le','-ar','48000','-ac','2',str(sound)],
                     check=True,creationflags=0x08000000 if os.name=='nt' else 0)
                 mat=jy.AudioMaterial(str(sound))
                 a_dur=min(seg_dur,mat.duration)

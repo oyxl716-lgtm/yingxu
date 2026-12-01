@@ -72,6 +72,16 @@ test('locateQuote handles paraphrased clauses and ASR typos, and AI fallback rec
   assert.equal(splitRecovered.inserted,1);
   const origClip=splitRecovered.project.clips.find(c=>c.audioRole==='original');
   assert.ok(origClip&&origClip.start<=150.72&&origClip.end>=154.52,'must extend across pause + misrecognized second half');
+
+  const pauseChars=narration.timedCharacters({duration:400,segments:[
+    {start:345.94,end:348.96,text:'我来看你了'},
+    {start:353.34,end:355.02,text:'我想对你说'},
+    {start:357.70,end:359.52,text:'在我心里'},
+    {start:359.52,end:359.98,text:'我一向在你身边'},
+    {start:361.32,end:363.56,text:'永远要给地方属于你'},
+  ]});
+  const pauseHit=locateQuote('我来看你了。我想对你说，在我心里，永远有个地方属于你。',pauseChars);
+  assert.ok(pauseHit&&pauseHit.start<=346&&pauseHit.end>=363.5,'must allow >2.5s emotional pause inside multi-clause quote');
 });
 
 async function tonePower(file,at,duration=.3){
@@ -111,4 +121,15 @@ test('real MP4 and Jianying sound alternate without overlap or skipping the narr
     const fracData=JSON.parse(await fs.readFile(path.join(fracDraft.path,'draft_content.json'),'utf8'));
     assert.equal(fracData.tracks.find(t=>t.name==='原片对白').segments[0].target_timerange.duration,666667);
   }finally{await fs.rm(root,{recursive:true,force:true});}
+});
+
+test('locateQuote handles anchored 3-char quotes safely and guards malformed char arrays',()=>{
+  const chars=narration.timedCharacters({duration:1200,segments:[
+    {start:100,end:102,text:'我凭什么相信你'},
+    {start:1069.42,end:1070.80,text:'我凭什么教官'}
+  ]});
+  assert.equal(locateQuote('凭什么？',chars,0),null,'unanchored 3-char quotes should stay guarded');
+  const nearHit=locateQuote('凭什么？',chars,1066);
+  assert.ok(nearHit&&nearHit.start>=1069&&nearHit.end<=1071);
+  assert.doesNotThrow(()=>locateQuote('中国空军没有俘虏',[{start:0,end:2,text:'中国空军没有俘虏'}]));
 });

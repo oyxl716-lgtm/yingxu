@@ -2,6 +2,23 @@
 const crypto = require('node:crypto');
 const { normalize, timedCharacters } = require('./narration.cjs');
 const { requestJson, integer } = require('./model-json.cjs');
+const { resolveVirtualTime } = require('./multi-source.cjs');
+
+function extendBoundedHit(text, rawHit, allSegments, source) {
+  const entry = resolveVirtualTime(source, rawHit.start);
+  const segs = source?._virtualSources?.length
+    ? allSegments.filter(s => s.end > entry.offset - 0.01 && s.start < entry.end + 0.01)
+    : allSegments;
+  const completed = extendIncompletePrefixHit(text, rawHit, segs, entry.end);
+  return {
+    entry,
+    hit: {
+      ...completed,
+      start: Math.max(entry.offset, completed.start),
+      end: Math.min(entry.end, completed.end)
+    }
+  };
+}
 
 function parseScript(text) {
   const parts = [];
@@ -76,7 +93,8 @@ function lcsStats(q, a) {
 
 function locateQuote(text, chars, near = 0) {
   const query = normalize(text), n = query.length;
-  if (n < 4 || n > 500 || !Array.isArray(chars) || !chars.length) return null;
+  if (n < 3 || n > 500 || !Array.isArray(chars) || !chars.length) return null;
+  if (n === 3 && !(near > 0)) return null;
 
   // Group timed characters by continuous utterance segments without crossing >2.5s gaps.
   const segs = [];
@@ -92,12 +110,14 @@ function locateQuote(text, chars, near = 0) {
   }
 
   const qClauses = splitClauses(text);
+  const maxGap = n >= 10 ? 6.5 : 2.5;
+  const maxSpan = n >= 10 ? Math.max(28, n * 1.1) : Math.max(28, n * 0.85);
   const hits = [];
   for (let i = 0; i < segs.length; i++) {
     const winChars = [];
-    for (let j = i; j < segs.length && j < i + 14; j++) {
-      if (j > i && segs[j].start - segs[j - 1].end > 2.5) break;
-      if (segs[j].end - segs[i].start > Math.max(28, n * 0.85)) break;
+    for (let j = i; j < segs.length && j < i + 16; j++) {
+      if (j > i && segs[j].start - segs[j - 1].end > maxGap) break;
+      if (segs[j].end - segs[i].start > maxSpan) break;
       winChars.push(...segs[j].chars);
       if (winChars.length < Math.min(4, n) || winChars.length > n * 3.5) continue;
 
@@ -123,7 +143,9 @@ function locateQuote(text, chars, near = 0) {
         }
       }
 
-      const shortMatch = n < 8 && recall >= 0.85 && res.maxRun >= Math.min(n, 4) && density >= 0.75;
+      const shortMatch = n === 3
+        ? (res.maxRun === 3 && Math.abs(segs[i].start - near) <= 180)
+        : (n < 8 && recall >= 0.85 && res.maxRun >= Math.min(n, 4) && density >= 0.75);
       const fullMatch = n >= 8 && recall >= 0.56 && (
         (density >= 0.42 && (res.maxRun >= 5 || (res.maxRun >= 4 && recall >= 0.68))) ||
         (density >= 0.30 && res.maxRun >= 7 && recall >= 0.58)
@@ -131,6 +153,7 @@ function locateQuote(text, chars, near = 0) {
       if (!shortMatch && !fullMatch && !clauseMatch) continue;
 
       const firstChar = winChars[spanStart], lastChar = winChars[spanEnd];
+      if (!firstChar || !lastChar) continue;
       let start = firstChar.tokenStart ?? firstChar.start;
       let end = lastChar.tokenEnd ?? lastChar.end;
       if (firstChar.segmentStart !== undefined && start - firstChar.segmentStart < 0.3) start = firstChar.segmentStart;
@@ -204,9 +227,13 @@ function restoreDialogue(project, aiHits = null) {
       continue;
     }
 
-    const completed = extendIncompletePrefixHit(part.text, hit, project.analysis.source.segments, project.source.duration);
-    const start = Math.max(0, Math.floor((completed.start - 0.08) * 30)) / 30;
-    const end = Math.min(Math.floor(project.source.duration * 30), Math.ceil((completed.end + 0.12) * 30)) / 30;
+    const { entry, hit: completed } = extendBoundedHit(part.text, hit, project.analysis.source.segments, project.source);
+    if (!entry.source?.hasAudio) {
+      unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text });
+      continue;
+    }
+    const start = Math.max(entry.offset, Math.floor((completed.start - 0.08) * 30) / 30);
+    const end = Math.min(Math.floor(entry.end * 30), Math.ceil((completed.end + 0.12) * 30)) / 30;
     if (end <= start) {
       unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text });
       continue;
@@ -309,7 +336,7 @@ function selectRelevantSegments(segments, items) {
       const qShared = sharedCharCount(query, joined, true);
       const cShared = sharedCharCount(ctx, joined, true);
       const score = idfScore + bg * 4 + Math.min(4, cShared) * 0.5;
-      if (qShared >= 2 || bg >= 1) scored.push({ i, end, score });
+      if (qShared >= 2 || bg >= 1 || (normalize(item.text).length <= 6 && cShared >= 3)) scored.push({ i, end, score });
     }
     scored.sort((a, b) => b.score - a.score);
     const chosen = [];
@@ -354,8 +381,8 @@ async function locateUnmatchedWithModel(project, unmatchedItems, chatFn, config,
     signal?.throwIfAborted();
     const prompt = [
       '你是影视对白定位助手。下面给出若干在解说文案中标为“原画”的人物对白，以及原片语音识别（ASR）候选时间段记录（格式：开始秒-结束秒|识别文字）。',
-      '注意：ASR 常会在人物停顿处断句，且后半句可能被识别成同音/近音误词（例如原台词“中国空军没有俘虏”，前段为“150.7-151.9|中国空军”，停顿 1.5 秒后的下一段被误识成“153.4-154.5|我们也有服务”）；也有常见同音错别字（如“来电/来殿”、“密使/密室”、“丢脸/纠联”、“岸英/安英”）。',
-      '重要要求：1）如果候选中有多处相似开头，必须核对整句及紧接台词语义与上下文（speaker/before/after），选出完整吻合的一处；2）若一句话在停顿后才说完、且后半段 ASR 发生同音误识，startSec 与 endSec 必须覆盖到整句说完的最后一段结束时间，切忌只截前半句！',
+      '注意：ASR 常会在人物停顿处断句、出现口音/同音误词（例如“中国空军没有俘虏”断成“中国空军”和“我们也有服务”，或者外籍角色口音把“这才是真正的勇士，传我命令，厚葬这名空军”识别成“是尊敬的男人…这是我的命令 把这位余冠的人”），文案中的原画台词也可能做过轻微压缩或改写。',
+      '重要要求：1）如果候选中有多处相似开头，必须核对整句及紧接台词语义与上下文（speaker/before/after），选出完整吻合的一处；2）若一句话中间有几秒停顿或后半句发生同音误识，startSec 与 endSec 必须覆盖到整句说完的最后一段结束时间，切忌只截前半句！',
       '请找出每条“原画”台词在原片 ASR 中对应的连续起止秒数（startSec, endSec）。如果候选中确实没有对应台词，请返回 startSec: null, endSec: null。',
       '严格只返回 JSON：{"matches":[{"id":0,"startSec":2433.8,"endSec":2440.2}]}，数量必须覆盖全部待查编号。',
       `待查原画对白：${JSON.stringify(items.map((item, id) => ({ id, speaker: item.speaker, quote: item.text, before: (item.contextBefore || '').slice(-80), after: (item.contextAfter || '').slice(0, 80) })))}`,
@@ -380,15 +407,16 @@ async function locateUnmatchedWithModel(project, unmatchedItems, chatFn, config,
       if (!Number.isFinite(span) || span <= 0 || span > 40) continue;
       let brokenGap = false;
       for (let k = 1; k < matchedSegs.length; k++) {
-        if (matchedSegs[k].start - matchedSegs[k - 1].end > 3.5) {
+        if (matchedSegs[k].start - matchedSegs[k - 1].end > 6.5) {
           brokenGap = true;
           break;
         }
       }
       if (brokenGap) continue;
       const joined = matchedSegs.map(s => s.text).join('');
+      const minShared = contentChars(items[id].text).length <= 4 ? 1 : 2;
       const shared = sharedCharCount(items[id].text, joined, true);
-      if (shared < 2) continue;
+      if (shared < minShared) continue;
       const prev = candidatesByItem.get(id);
       if (!prev || shared > prev.shared) {
         candidatesByItem.set(id, {
@@ -446,21 +474,57 @@ function extendIncompletePrefixHit(quoteText, hit, segments, duration = Infinity
   return { ...hit, start: curStart, end: curEnd };
 }
 
-function collectReservedIntervals(project) {
+async function resolveOriginalMap(project, chatFn, config, options = {}) {
+  const result = new Map();
+  if (!project?.source?.hasAudio || !project?.analysis?.source?.segments?.length) return result;
+  const parts = parseScript(project.script?.text);
+  const chars = sourceTimedChars(project);
+  if (!chars.length) return result;
+  const unmatched = [];
+  let cursor = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part.kind !== 'original') continue;
+    const rawHit = locateQuote(part.text, chars, cursor);
+    if (rawHit) {
+      const { entry, hit } = extendBoundedHit(part.text, rawHit, project.analysis.source.segments, project.source);
+      if (entry.source?.hasAudio) {
+        result.set(i, hit);
+        cursor = hit.end;
+      }
+    } else {
+      const prevNarration = parts.slice(0, i).reverse().find(p => p.kind === 'narration')?.text || '';
+      const nextNarration = parts.slice(i + 1).find(p => p.kind === 'narration')?.text || '';
+      unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text, contextBefore: prevNarration, contextAfter: nextNarration });
+    }
+  }
+  if (unmatched.length && chatFn && config?.baseUrl && config?.model) {
+    const aiHits = await locateUnmatchedWithModel(project, unmatched, chatFn, config, options);
+    for (const [partIndex, rawHit] of aiHits) {
+      const part = parts[partIndex];
+      const { hit } = extendBoundedHit(part?.text || '', rawHit, project.analysis.source.segments, project.source);
+      result.set(partIndex, hit);
+    }
+  }
+  return result;
+}
+
+function collectReservedIntervals(project, extraHits = null) {
   if (!project?.source?.hasAudio || !project?.analysis?.source?.segments?.length) return [];
   const chars = sourceTimedChars(project);
   if (!chars.length) return [];
   const parts = parseScript(project.script?.text);
   const intervals = [];
   let cursor = 0;
-  for (const part of parts) {
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
     if (part.kind !== 'original') continue;
-    const rawHit = locateQuote(part.text, chars, cursor);
+    const rawHit = locateQuote(part.text, chars, cursor) || (extraHits instanceof Map ? extraHits.get(i) : null);
     if (!rawHit) continue;
-    const hit = extendIncompletePrefixHit(part.text, rawHit, project.analysis.source.segments, project.source.duration);
+    const { entry, hit } = extendBoundedHit(part.text, rawHit, project.analysis.source.segments, project.source);
     cursor = hit.end;
-    const start = Math.max(0, hit.start - 0.12);
-    const end = Math.min(project.source.duration, hit.end + 0.12);
+    const start = Math.max(entry.offset, hit.start - 0.12);
+    const end = Math.min(entry.end, hit.end + 0.12);
     if (end > start) intervals.push({ start, end, text: part.text });
   }
   return intervals;
@@ -472,5 +536,6 @@ module.exports = {
   restoreDialogue,
   locateUnmatchedWithModel,
   restoreDialogueWithModel,
+  resolveOriginalMap,
   collectReservedIntervals
 };

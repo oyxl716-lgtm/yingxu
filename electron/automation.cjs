@@ -5,6 +5,7 @@ const crypto=require('node:crypto');
 const {spawn,spawnSync}=require('node:child_process');
 const engine=require('./engine.cjs');
 const narration=require('./narration.cjs');
+const {clipSource,resolveVirtualTime,sourceBoundEnd}=require('./multi-source.cjs');
 const normalize=s=>String(s||'').normalize('NFKC').replace(/[^\p{L}\p{N}]/gu,'').toLowerCase();
 const fsSync=require('node:fs');
 function bundledWorker(){
@@ -129,23 +130,65 @@ async function worker(request,{signal,onProgress=()=>{}}={}){
 }
 const ASR_VERSION=2;
 async function fingerprint(file){const stat=await fs.stat(file);return crypto.createHash('sha256').update(`${path.resolve(file)}|${stat.size}|${stat.mtimeMs}`).digest('hex');}
+async function readAsrCheckpoint(checkpointPath){
+  if(!checkpointPath)return {segments:[],complete:false};
+  let raw='';
+  try{raw=await fs.readFile(checkpointPath,'utf8');}catch{return {segments:[],complete:false};}
+  const segments=[];let complete=false;
+  for(const line of raw.split(/\r?\n/)){
+    const trimmed=line.trim();
+    if(!trimmed)continue;
+    try{
+      const item=JSON.parse(trimmed);
+      if(item?.__complete__===true){complete=true;continue;}
+      if(Number.isFinite(item?.start)&&Number.isFinite(item?.end)&&typeof item?.text==='string')segments.push(item);
+    }catch{}
+  }
+  return {segments,complete};
+}
 async function transcribe(media,cacheDir,{model='small',device='auto',modelsDir,bundledModelsDir,signal,onProgress}={}){
   if(!media)throw new Error('请先导入对应的原片或配音。');
   const fp=await fingerprint(media.path);const cacheFile=path.join(cacheDir,`asr-v${ASR_VERSION}-${fp}-${model}.json`);
+  const checkpointPath=path.join(cacheDir,`asr-checkpoint-${fp}-${model}-${crypto.randomUUID().slice(0,8)}.jsonl`);
   await fs.mkdir(cacheDir,{recursive:true});
   try{const cached=JSON.parse(await fs.readFile(cacheFile,'utf8'));if(cached.fingerprint===fp&&cached.asrVersion===ASR_VERSION&&cached.segments?.some(s=>s.words?.length))return {...cached,cached:true};}catch{}
-  const request={action:'asr',path:media.path,duration:media.duration,model,device,...(modelsDir?{modelsDir}:{}),...(bundledModelsDir?{bundledModelsDir}:{})};
-  const result=await transcribeWorker(request,{signal,onProgress});
-  const analysis={...result,asrVersion:ASR_VERSION,path:media.path,fingerprint:fp,duration:media.duration,createdAt:new Date().toISOString()};
-  await fs.writeFile(cacheFile,JSON.stringify(analysis),'utf8');return analysis;
+  const request={action:'asr',path:media.path,duration:media.duration,model,device,checkpointPath,...(modelsDir?{modelsDir}:{}),...(bundledModelsDir?{bundledModelsDir}:{})};
+  try{
+    const result=await transcribeWorker(request,{signal,onProgress});
+    const analysis={...result,asrVersion:ASR_VERSION,path:media.path,fingerprint:fp,duration:media.duration,createdAt:new Date().toISOString()};
+    await fs.writeFile(cacheFile,JSON.stringify(analysis),'utf8');return analysis;
+  }finally{
+    await fs.rm(checkpointPath,{force:true}).catch(()=>{});
+  }
 }
 async function transcribeWorker(request,options={},runWorker=worker){
   try{return await runWorker(request,options);}
   catch(error){
     const cudaRuntimeFail=/cublas|cudnn|cuda|curand|cufft|nvrtc|\.dll/i.test(String(error?.message||''));
     if(request.device!=='auto'||(!error.workerSilent&&!cudaRuntimeFail)||options.signal?.aborted)throw error;
+    const cp=await readAsrCheckpoint(request.checkpointPath);
+    if(cp.segments.length){
+      const lastEnd=cp.segments[cp.segments.length-1].end;
+      if(cp.complete||lastEnd>=Number(request.duration||0)-0.5){
+        return {segments:cp.segments,model:request.model||'small',device:'cuda'};
+      }
+      if(lastEnd>=10){
+        const tailDir=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-asr-tail-'));
+        const tailFile=path.join(tailDir,'tail.wav');
+        try{
+          options.onProgress?.({progress:Math.min(.95,lastEnd/Math.max(.01,request.duration||lastEnd)),label:`显卡已识别 ${cp.segments.length} 句，正在用 CPU 补全剩余片段`});
+          await engine.run(engine.findTool('ffmpeg'),['-hide_banner','-loglevel','error','-y','-ss',String(lastEnd),'-i',request.path,'-vn','-ar','16000','-ac','1','-c:a','pcm_s16le',tailFile],{signal:options.signal,timeout:120000});
+          const tailResult=await runWorker({...request,path:tailFile,offset:lastEnd,checkpointPath:undefined,device:'cpu'},options);
+          return {segments:[...cp.segments,...(tailResult.segments||[])],model:request.model||'small',device:'cpu-resumed'};
+        }catch(resumeErr){
+          if(options.signal?.aborted)throw resumeErr;
+        }finally{
+          await fs.rm(tailDir,{recursive:true,force:true}).catch(()=>{});
+        }
+      }
+    }
     options.onProgress?.({progress:0,label:cudaRuntimeFail?'显卡加速不可用，正在用 CPU 重试':'识别进程意外退出，正在用 CPU 重试'});
-    try{return await runWorker({...request,device:'cpu'},options);}
+    try{return await runWorker({...request,checkpointPath:undefined,device:'cpu'},options);}
     catch(retryError){
       const failure=new Error(`${error.message}；已切换 CPU 重试，仍未成功：${retryError.message}`);
       failure.cause=retryError;throw failure;
@@ -429,16 +472,23 @@ function buildTimeline(project,matches){
     const candidate=row.candidates[row.selected];
     if(!candidate||!Number.isFinite(candidate.start))throw new Error('候选画面无效，请重新检索。');
     let remaining=Math.round(row.voiceEnd*30)-Math.round(row.voiceStart*30);
-    const sourceFrames=Math.floor(project.source.duration*30+1e-6);
-    const first=Math.max(0,Math.min(sourceFrames-Math.min(remaining,sourceFrames),Math.round(candidate.start*30)))/30;
+    const candidateSrc=candidate.sourcePath?clipSource(project,candidate):null;
+    const activeSource=candidateSrc||project.source;
+    const resolved=resolveVirtualTime(activeSource,candidate.start);
+    const boundStart=candidateSrc?0:resolved.offset;
+    const boundEnd=candidateSrc?activeSource.duration:resolved.end;
+    const boundMinFrames=Math.ceil(boundStart*30-1e-6);
+    const boundMaxFrames=Math.floor(boundEnd*30+1e-6);
+    const segFrames=Math.max(1,boundMaxFrames-boundMinFrames);
+    const first=Math.max(boundMinFrames,Math.min(boundMaxFrames-Math.min(remaining,segFrames),Math.round(candidate.start*30)))/30;
     let source=first;
     if(!Number.isFinite(remaining)||remaining<0)throw new Error('配音时间无效。');
     // Loop only when the selected interval reaches the physical end of the source.
     while(remaining>0){
-      const frames=Math.min(remaining,Math.floor((project.source.duration-source)*30+1e-6));
+      const frames=Math.min(remaining,Math.floor((boundEnd-source)*30+1e-6));
       if(frames<=0)throw new Error('选中的画面超出原片范围。');
       const length=frames/30;
-      clips.push({id:engine.id(),start:source,end:source+length,label:row.text.slice(0,20),matchId:row.id,weak:row.weak===true});
+      clips.push({id:engine.id(),start:source,end:source+length,label:row.text.slice(0,20),...(candidateSrc?{sourcePath:candidateSrc.path}:{}),matchId:row.id,weak:row.weak===true});
       if(clips.length>500)throw new Error('生成的片段超过 500 段，请缩短配音。');
       remaining-=frames;source=first;
     }
@@ -621,10 +671,12 @@ async function reviewCandidates(project,row,config,cacheDir,{signal,onProgress}=
     if(signal?.aborted)throw new Error('已取消任务');
     onProgress?.({progress:i/row.candidates.length,label:`提取候选画面 ${i+1}`});
     const c=row.candidates[i];
-    content.push({type:'text',text:`候选 ${i}：原片 ${c.start.toFixed(2)} 秒。对白参考：${c.text.slice(0,500)}`});
+    const cSrc=c.sourcePath?clipSource(project,c):project.source;
+    const boundEnd=c.sourcePath?cSrc.duration:sourceBoundEnd(project.source,c.start);
+    content.push({type:'text',text:`候选 ${i}：${c.sourceName?`${c.sourceName} `:''}原片 ${c.start.toFixed(2)} 秒。对白参考：${c.text.slice(0,500)}`});
     for(const fraction of [.2,.75]){
-      const second=Math.max(0,Math.min(project.source.duration-.05,c.start+(c.end-c.start)*fraction));
-      const file=await engine.poster(project.source,second,cacheDir,signal);
+      const second=Math.max(0,Math.min(boundEnd-.05,c.start+(c.end-c.start)*fraction));
+      const file=await engine.poster(cSrc,second,cacheDir,signal);
       content.push({type:'image_url',image_url:{url:'data:image/jpeg;base64,'+(await fs.readFile(file)).toString('base64')}});
     }
   }

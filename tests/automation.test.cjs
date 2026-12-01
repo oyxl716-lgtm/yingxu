@@ -30,6 +30,33 @@ test('silent automatic ASR worker exit retries on CPU and surfaces a second fail
   });
   assert.deepEqual(cudaCalls,['auto','cpu']);
   assert.equal(cudaFallback.device,'cpu');
+
+  const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-asr-cp-'));
+  try{
+    const doneCp=path.join(tmp,'done.jsonl');
+    await fs.writeFile(doneCp,JSON.stringify({start:0,end:48,text:'前面全部识别'})+'\n'+JSON.stringify({__complete__:true})+'\n','utf8');
+    let retried=false;
+    const recovered=await automation.transcribeWorker({action:'asr',device:'auto',model:'small',duration:50,checkpointPath:doneCp},{},async request=>{
+      if(request.device==='auto')throw Object.assign(new Error('cuda teardown exit'),{workerSilent:true});
+      retried=true;return {device:'cpu',segments:[]};
+    });
+    assert.equal(retried,false);
+    assert.equal(recovered.segments.length,1);
+    assert.equal(recovered.segments[0].text,'前面全部识别');
+
+    const partialWav=path.join(tmp,'src.wav');
+    await engine.run(engine.findTool('ffmpeg'),['-hide_banner','-loglevel','error','-y','-f','lavfi','-i','sine=frequency=440:duration=14','-ar','16000','-ac','1',partialWav]);
+    const partCp=path.join(tmp,'part.jsonl');
+    await fs.writeFile(partCp,JSON.stringify({start:0,end:11,text:'前半段已识别'})+'\n','utf8');
+    let resumeOffset=null;
+    const partialResumed=await automation.transcribeWorker({action:'asr',device:'auto',model:'small',path:partialWav,duration:14,checkpointPath:partCp},{},async request=>{
+      if(request.device==='auto')throw Object.assign(new Error('cuda tail crash'),{workerSilent:true});
+      resumeOffset=request.offset;
+      return {device:'cpu',segments:[{start:11.2,end:13.8,text:'后半段补齐'}]};
+    });
+    assert.equal(resumeOffset,11);
+    assert.deepEqual(partialResumed.segments.map(s=>s.text),['前半段已识别','后半段补齐']);
+  }finally{await fs.rm(tmp,{recursive:true,force:true});}
 });
 
 test('dialogue retrieval finds source quote and does not fabricate a hit for absent terms',()=>{

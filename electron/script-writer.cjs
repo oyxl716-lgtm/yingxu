@@ -5,6 +5,7 @@ const crypto=require('node:crypto');
 const engine=require('./engine.cjs');
 const automation=require('./automation.cjs');
 const {concurrent}=require('./concurrent.cjs');
+const {samePath}=require('./multi-source.cjs');
 
 const INDEX_VERSION=2;
 
@@ -104,6 +105,37 @@ function formatDialogueIndex(analysis,maxChars=24000){
   return lines.join('\n').slice(0,maxChars);
 }
 
+function findAnalysisForSource(src,analysis,analysesByPath){
+  if(Array.isArray(analysesByPath)){
+    const hit=analysesByPath.find(item=>samePath(item?.path,src?.path));
+    if(hit)return hit;
+  }else if(analysesByPath&&typeof analysesByPath==='object'){
+    for(const [k,v] of Object.entries(analysesByPath)){
+      if(samePath(k,src?.path)||samePath(v?.path,src?.path))return v;
+    }
+  }
+  return analysis||null;
+}
+
+function formatMultiDialogueIndex(sources,analysis,analysesByPath,maxChars=24000){
+  if(!Array.isArray(sources)||sources.length<=1){
+    return formatDialogueIndex(findAnalysisForSource(sources?.[0],analysis,analysesByPath),maxChars);
+  }
+  const perLimit=Math.max(2000,Math.floor(maxChars/sources.length));
+  const sections=[];
+  for(const [i,src] of sources.entries()){
+    const item=findAnalysisForSource(src,null,analysesByPath);
+    const body=formatDialogueIndex(item,perLimit);
+    if(body){
+      sections.push(`=== 视频 ${i+1}《${path.parse(src.name).name}》（${formatClock(src.duration)}）对白 ===\n${body}`);
+    }
+  }
+  if(!sections.length&&analysis?.segments?.length){
+    return formatDialogueIndex(analysis,maxChars);
+  }
+  return sections.join('\n\n').slice(0,maxChars);
+}
+
 function formatClock(seconds){
   const s=Math.max(0,Math.floor(Number(seconds)||0));
   return `${String(Math.floor(s/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`;
@@ -183,20 +215,35 @@ async function uploadGoogleVideo(filePath,apiKey,{fetchImpl=fetch,signal,onProgr
   throw new Error('等待 Google 解析视频超时。');
 }
 
-async function generateWithGoogleVideo({source,analysis,config,userPrompt,wordCount='',cacheDir,ffmpeg,signal,onProgress,fetchImpl=fetch}){
-  const liteFile=await prepareLightweightVideo(source,cacheDir,ffmpeg,{signal,onProgress});
-  let uploaded=null;
+async function generateWithGoogleVideo({source,sources,analysis,analysesByPath,config,userPrompt,wordCount='',cacheDir,ffmpeg,signal,onProgress,fetchImpl=fetch}){
+  const list=Array.isArray(sources)&&sources.length?sources:[source];
+  const uploadedList=[];
   try{
-    uploaded=await uploadGoogleVideo(liteFile,config.apiKey,{fetchImpl,signal,onProgress});
-    onProgress?.({progress:0.72,label:`正在由 ${config.model} 观看全片并创作文案`});
-    const subtitles=formatDialogueIndex(analysis);
-    const prompt=applyTemplatePlaceholders(userPrompt,{subtitles,dramaName:path.parse(source.name).name,wordCount});
+    const videoParts=[];
+    for(const [vi,src] of list.entries()){
+      const liteFile=await prepareLightweightVideo(src,cacheDir,ffmpeg,{
+        signal,
+        onProgress:ev=>onProgress?.({...ev,progress:(vi+Math.min(0.6,ev.progress||0))/list.length*0.7,label:list.length>1?`[${vi+1}/${list.length} ${src.name}] ${ev.label}`:ev.label}),
+      });
+      const uploaded=await uploadGoogleVideo(liteFile,config.apiKey,{
+        fetchImpl,
+        signal,
+        onProgress:ev=>onProgress?.({...ev,progress:(vi+Math.max(0.2,ev.progress||0))/list.length*0.7,label:list.length>1?`[${vi+1}/${list.length} ${src.name}] ${ev.label}`:ev.label}),
+      });
+      uploadedList.push(uploaded);
+      if(list.length>1)videoParts.push({text:`以下是第 ${vi+1} 个视频《${path.parse(src.name).name}》（时长 ${formatClock(src.duration)}）：`});
+      videoParts.push({file_data:{mime_type:'video/mp4',file_uri:uploaded.uri}});
+    }
+    onProgress?.({progress:0.72,label:`正在由 ${config.model} 观看全部原片并创作文案`});
+    const subtitles=formatMultiDialogueIndex(list,analysis,analysesByPath);
+    const dramaName=list.map(s=>path.parse(s.name).name).join(' / ');
+    const prompt=applyTemplatePlaceholders(userPrompt,{subtitles,dramaName,wordCount});
     const res=await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.model)}:generateContent`,{
       method:'POST',
       headers:{'Content-Type':'application/json','X-goog-api-key':config.apiKey},
       body:JSON.stringify({
         contents:[{parts:[
-          {file_data:{mime_type:'video/mp4',file_uri:uploaded.uri}},
+          ...videoParts,
           {text:prompt},
         ]}],
         generationConfig:{temperature:0.5,maxOutputTokens:8192},
@@ -211,56 +258,66 @@ async function generateWithGoogleVideo({source,analysis,config,userPrompt,wordCo
     onProgress?.({progress:1,label:'文案创作完成'});
     return {text:stripFences(text),mode:'google-video'};
   }finally{
-    if(uploaded?.name){
-      fetchImpl(`https://generativelanguage.googleapis.com/v1beta/${uploaded.name}`,{
-        method:'DELETE',headers:{'X-goog-api-key':config.apiKey},
-      }).catch(()=>{});
+    for(const uploaded of uploadedList){
+      if(uploaded?.name){
+        fetchImpl(`https://generativelanguage.googleapis.com/v1beta/${uploaded.name}`,{
+          method:'DELETE',headers:{'X-goog-api-key':config.apiKey},
+        }).catch(()=>{});
+      }
     }
   }
 }
 
-async function generateWithOpenAiFrames({source,analysis,config,writerConfig,userPrompt,wordCount='',cacheDir,signal,onProgress,chatImpl=automation.chat,workerImpl=automation.worker}){
-  const totalSamples=Math.min(72,Math.max(12,Math.ceil(source.duration/35)));
-  const batchSize=12;
-  const batches=Math.ceil(totalSamples/batchSize);
-  const segs=analysis?.segments||[];
+async function generateWithOpenAiFrames({source,sources,analysis,analysesByPath,config,writerConfig,userPrompt,wordCount='',cacheDir,signal,onProgress,chatImpl=automation.chat,workerImpl=automation.worker}){
+  const list=Array.isArray(sources)&&sources.length?sources:[source];
   const summaries=[];
+  for(const [vi,src] of list.entries()){
+    const perSourceBudget=Math.max(12,Math.min(72,Math.ceil((src.duration||60)/35)));
+    const totalSamples=list.length>1?Math.min(48,perSourceBudget):perSourceBudget;
+    const batchSize=12;
+    const batches=Math.ceil(totalSamples/batchSize);
+    const srcAnalysis=findAnalysisForSource(src,list.length===1?analysis:null,analysesByPath);
+    const segs=srcAnalysis?.segments||[];
+    const prefix=list.length>1?`视频 ${vi+1}/${list.length}《${path.parse(src.name).name}》`:'原片';
 
-  for(let b=0;b<batches;b++){
-    signal?.throwIfAborted();
-    onProgress?.({progress:0.08+0.55*(b/batches),label:`正在抽取并阅读第 ${b+1} / ${batches} 章原片画面`});
-    const startIdx=b*batchSize;
-    const endIdx=Math.min(totalSamples,startIdx+batchSize);
-    const frames=[];
-    let firstTime=source.duration,lastTime=0;
-    for(let i=startIdx;i<endIdx;i++){
-      const t=Math.min(Math.max(0.5,source.duration-0.5),(i+0.5)*source.duration/totalSamples);
-      firstTime=Math.min(firstTime,t);lastTime=Math.max(lastTime,t);
-      const img=await engine.poster(source,t,cacheDir,signal);
-      const mm=String(Math.floor(t/60)).padStart(2,'0');
-      const ss=String(Math.floor(t%60)).padStart(2,'0');
-      frames.push({path:img,label:`${mm}:${ss}`});
+    for(let b=0;b<batches;b++){
+      signal?.throwIfAborted();
+      const frac=(vi+(b/batches))/list.length;
+      onProgress?.({progress:0.08+0.60*frac,label:`正在抽取并阅读 ${prefix} 第 ${b+1} / ${batches} 章画面`});
+      const startIdx=b*batchSize;
+      const endIdx=Math.min(totalSamples,startIdx+batchSize);
+      const frames=[];
+      let firstTime=src.duration,lastTime=0;
+      for(let i=startIdx;i<endIdx;i++){
+        const t=Math.min(Math.max(0.5,src.duration-0.5),(i+0.5)*src.duration/totalSamples);
+        firstTime=Math.min(firstTime,t);lastTime=Math.max(lastTime,t);
+        const img=await engine.poster(src,t,cacheDir,signal);
+        const mm=String(Math.floor(t/60)).padStart(2,'0');
+        const ss=String(Math.floor(t%60)).padStart(2,'0');
+        frames.push({path:img,label:`${mm}:${ss}`});
+      }
+      const sheetPath=path.join(cacheDir,`writer-sheet-${crypto.createHash('sha1').update(JSON.stringify(frames)).digest('hex')}.jpg`);
+      try{await fs.access(sheetPath);}catch{await workerImpl({action:'sheet',frames,output:sheetPath},{signal});}
+      const imageUrl={type:'image_url',image_url:{url:'data:image/jpeg;base64,'+(await fs.readFile(sheetPath)).toString('base64')}};
+      const chapterDialogue=segs.filter(s=>s.end>=firstTime-10&&s.start<=lastTime+10)
+        .map(s=>`[${String(Math.floor(s.start/60)).padStart(2,'0')}:${String(Math.floor(s.start%60)).padStart(2,'0')}] ${s.text}`).join('\n').slice(0,4000);
+      const summary=await chatImpl(config,[{
+        role:'user',
+        content:[
+          {type:'text',text:`这是${prefix}第 ${b+1}/${batches} 部分的按时间顺序抽帧拼图。请客观记录画面中的主要人物动作、情绪冲突、场景推进与关键事件（不超过 450 字），仅列出你在图片与参考对白中看到的真实事实，不要编造。\n参考对白：\n${chapterDialogue||'(无对白信息)'}`},
+          imageUrl,
+        ],
+      }],{signal,maxTokens:1600});
+      summaries.push(`【${list.length>1?`视频 ${vi+1}《${path.parse(src.name).name}》 `:''}第 ${b+1} 部分 ${Math.floor(firstTime/60)}:${String(Math.floor(firstTime%60)).padStart(2,'0')} - ${Math.floor(lastTime/60)}:${String(Math.floor(lastTime%60)).padStart(2,'0')}】\n${summary}`);
     }
-    const sheetPath=path.join(cacheDir,`writer-sheet-${crypto.createHash('sha1').update(JSON.stringify(frames)).digest('hex')}.jpg`);
-    try{await fs.access(sheetPath);}catch{await workerImpl({action:'sheet',frames,output:sheetPath},{signal});}
-    const imageUrl={type:'image_url',image_url:{url:'data:image/jpeg;base64,'+(await fs.readFile(sheetPath)).toString('base64')}};
-    const chapterDialogue=segs.filter(s=>s.end>=firstTime-10&&s.start<=lastTime+10)
-      .map(s=>`[${String(Math.floor(s.start/60)).padStart(2,'0')}:${String(Math.floor(s.start%60)).padStart(2,'0')}] ${s.text}`).join('\n').slice(0,4000);
-    const summary=await chatImpl(config,[{
-      role:'user',
-      content:[
-        {type:'text',text:`这是原片第 ${b+1}/${batches} 部分的按时间顺序抽帧拼图。请客观记录画面中的主要人物动作、情绪冲突、场景推进与关键事件（不超过 450 字），仅列出你在图片与参考对白中看到的真实事实，不要编造。\n参考对白：\n${chapterDialogue||'(无对白信息)'}`},
-        imageUrl,
-      ],
-    }],{signal,maxTokens:1600});
-    summaries.push(`【第 ${b+1} 部分 ${Math.floor(firstTime/60)}:${String(Math.floor(firstTime%60)).padStart(2,'0')} - ${Math.floor(lastTime/60)}:${String(Math.floor(lastTime%60)).padStart(2,'0')}】\n${summary}`);
   }
 
   const finalConfig=writerConfig||config;
   onProgress?.({progress:0.75,label:`正在由 ${finalConfig.model} 统稿撰写解说文案`});
   const plot=summaries.join('\n\n');
-  const subtitles=formatDialogueIndex(analysis);
-  const prompt=applyTemplatePlaceholders(userPrompt,{plot,subtitles,dramaName:path.parse(source.name).name,wordCount});
+  const subtitles=formatMultiDialogueIndex(list,analysis,analysesByPath);
+  const dramaName=list.map(s=>path.parse(s.name).name).join(' / ');
+  const prompt=applyTemplatePlaceholders(userPrompt,{plot,subtitles,dramaName,wordCount});
   const startAt=Date.now();
   let sawDelta=false,lastEmit=0;
   const waitTimer=setInterval(()=>{
@@ -296,14 +353,15 @@ async function generateWithOpenAiFrames({source,analysis,config,writerConfig,use
 }
 
 async function generateScript(options){
-  const {source,config,userPrompt}=options;
-  if(!source?.path)throw new Error('请先上传或导入原片。');
+  const {source,sources,config,userPrompt}=options;
+  const list=Array.isArray(sources)&&sources.length?sources:(source?.path?[source]:[]);
+  if(!list.length||!list[0]?.path)throw new Error('请先上传或导入原片。');
   if(!config?.baseUrl||!config?.model)throw new Error('请先在「模型配置」填写服务地址和模型名称。');
   if(!String(userPrompt||'').trim())throw new Error('请先填写或选择一条创作提示词。');
   if(isGoogleOfficial(config.baseUrl)&&config.apiKey){
-    return generateWithGoogleVideo(options);
+    return generateWithGoogleVideo({...options,sources:list,source:list[0]});
   }
-  return generateWithOpenAiFrames(options);
+  return generateWithOpenAiFrames({...options,sources:list,source:list[0]});
 }
 
 async function resolveFingerprint(source){
@@ -439,18 +497,92 @@ async function indexSource({source,analysis,config,cacheDir,ffmpeg,force=false,s
   return result;
 }
 
-function buildChatSystemPrompt({source,analysis,sourceIndex,userPrompt='',wordCount='',latestUserMessage=''}){
-  const dramaName=source?.name?path.parse(source.name).name:'影视作品';
-  const durationLabel=source?.duration?formatClock(source.duration):'未知';
-  const chapterText=(sourceIndex?.chapters||[])
-    .map((c,i)=>`【第 ${i+1} 部分 ${c.label||`${formatClock(c.start)} - ${formatClock(c.end)}`}】\n${c.summary}`)
+async function indexSources({source,sources,analysis,analysesByPath,config,cacheDir,ffmpeg,force=false,signal,onProgress,chatImpl=automation.chat,workerImpl=automation.worker,fetchImpl=fetch}){
+  const list=Array.isArray(sources)&&sources.length?sources:(source?.path?[source]:[]);
+  if(!list.length)throw new Error('请先上传或导入原片。');
+  const results=[];
+  for(const [vi,src] of list.entries()){
+    signal?.throwIfAborted();
+    const srcAnalysis=findAnalysisForSource(src,list.length===1?analysis:null,analysesByPath);
+    const single=await indexSource({
+      source:src,
+      analysis:srcAnalysis,
+      config,
+      cacheDir,
+      ffmpeg,
+      force,
+      signal,
+      onProgress:ev=>onProgress?.({
+        ...ev,
+        progress:(vi+Math.min(1,ev.progress||0))/list.length,
+        label:list.length>1?`[${vi+1}/${list.length} ${src.name}] ${ev.label}`:ev.label,
+      }),
+      chatImpl,
+      workerImpl,
+      fetchImpl,
+    });
+    results.push({src,index:single});
+  }
+  const combinedFp=results.length===1
+    ?results[0].index.fingerprint
+    :crypto.createHash('sha1').update(JSON.stringify(results.map(r=>[r.src.path,r.index.fingerprint]))).digest('hex');
+  return {
+    version:INDEX_VERSION,
+    fingerprint:combinedFp,
+    mode:results[0].index.mode,
+    model:config.model,
+    createdAt:Date.now(),
+    fromCache:results.every(r=>r.index.fromCache===true),
+    sources:results.map(r=>({
+      path:r.src.path,
+      name:r.src.name,
+      duration:r.src.duration,
+      fingerprint:r.index.fingerprint,
+      mode:r.index.mode,
+      chapters:r.index.chapters,
+    })),
+    chapters:results.flatMap((r,vi)=>r.index.chapters.map(c=>({
+      ...c,
+      sourceIndex:vi,
+      sourcePath:r.src.path,
+      sourceName:r.src.name,
+    }))),
+  };
+}
+
+function formatChapterIndexText({sourceIndex,sources}){
+  const list=Array.isArray(sources)?sources:[];
+  if(Array.isArray(sourceIndex?.sources)&&sourceIndex.sources.length>1){
+    return sourceIndex.sources.map((srcItem,vi)=>{
+      const body=(srcItem.chapters||[])
+        .map((c,i)=>`【第 ${i+1} 部分 ${c.label||`${formatClock(c.start)} - ${formatClock(c.end)}`}】\n${c.summary}`)
+        .join('\n\n');
+      return `=== 视频 ${vi+1}《${path.parse(srcItem.name||srcItem.path).name}》（时长 ${formatClock(srcItem.duration)}）剧情索引 ===\n${body||'(暂无章节摘要)'}`;
+    }).join('\n\n');
+  }
+  return (sourceIndex?.chapters||[])
+    .map((c,i)=>{
+      const tag=list.length>1&&c.sourceName?`视频 ${(c.sourceIndex??0)+1}《${path.parse(c.sourceName).name}》 · `:'';
+      return `【${tag}第 ${i+1} 部分 ${c.label||`${formatClock(c.start)} - ${formatClock(c.end)}`}】\n${c.summary}`;
+    })
     .join('\n\n');
-  const dialogueText=formatDialogueIndex(analysis,36000);
+}
+
+function buildChatSystemPrompt({source,sources,analysis,analysesByPath,sourceIndex,userPrompt='',wordCount='',latestUserMessage=''}){
+  const list=Array.isArray(sources)&&sources.length?sources:(source?.path?[source]:[]);
+  const dramaName=list.length>1
+    ?list.map(s=>path.parse(s.name).name).join('、')
+    :(source?.name?path.parse(source.name).name:'影视作品');
+  const durationLabel=list.length>1
+    ?`共 ${list.length} 个视频（合计 ${formatClock(list.reduce((n,s)=>n+(Number(s.duration)||0),0))}：${list.map((s,i)=>`视频${i+1}《${path.parse(s.name).name}》${formatClock(s.duration)}`).join('、')}）`
+    :(source?.duration?formatClock(source.duration):'未知');
+  const chapterText=formatChapterIndexText({sourceIndex,sources:list});
+  const dialogueText=formatMultiDialogueIndex(list,analysis,analysesByPath,36000);
   const cleanPrompt=String(userPrompt||'').trim();
   const cleanCount=String(wordCount||'').trim();
   if(!cleanPrompt&&!cleanCount){
     return [
-      `以下仅提供当前视频《${dramaName}》（时长 ${durationLabel}）的画面与对白索引作为参考资料；你的任务目标、角色定位、风格和输出格式完全以用户在对话中的输入为准，无任何前置限制：`,
+      `以下仅提供当前视频《${dramaName}》（${list.length>1?durationLabel:`时长 ${durationLabel}`}）的画面与对白索引作为参考资料；你的任务目标、角色定位、风格和输出格式完全以用户在对话中的输入为准，无任何前置限制：`,
       `【原片画面与剧情索引】\n${chapterText||'(暂无画面分段索引)'}`,
       `【原片对白时间索引】\n${dialogueText||'(暂无对白索引)'}`,
     ].join('\n\n');
@@ -458,7 +590,7 @@ function buildChatSystemPrompt({source,analysis,sourceIndex,userPrompt='',wordCo
   const effectiveCount=resolveEffectiveWordCount({userPrompt:cleanPrompt,wordCount:cleanCount,latestUserMessage});
 
   const sections=[
-    `你是用户的原片创作与校对助手。用户已对当前原片《${dramaName}》（总时长 ${durationLabel}）建立了剧情画面与对白索引，将在对话中向你下达具体任务（例如梳理剧情、净化文案、校对错别字与人名、局部修改或撰写解说正文等）。`,
+    `你是用户的原片创作与校对助手。用户已对当前原片《${dramaName}》（${list.length>1?durationLabel:`总时长 ${durationLabel}`}）建立了剧情画面与对白索引，将在对话中向你下达具体任务（例如梳理剧情、净化文案、校对错别字与人名、局部修改或撰写解说正文等）。`,
     `【核心原则 — 你的任务与输出格式必须以用户当轮对话指令为最高优先】
 1. 严格按用户在对话框里要求的目标、步骤和输出格式回复。用户要求做什么（如指出/纠正错别字、对比修正、保留原文结构净化、列大纲、局部微调）就做什么，绝对不要擅自把校对/净化/修改任务变成“重写一篇全新解说文案”。
 2. 若原文案包含当前索引片段中未出现的前情或跨集衔接剧情（例如上一集结尾交代），请尊重并保留原文案的剧情脉络（如有需要仅简短标注“本段未在当前原片索引中出现”），切勿擅自删改或强行用当前集画面重写替代；对于当前原片内的人物姓名、错别字、原片真实台词和动作细节，则对照下方索引逐一校对纠正。
@@ -487,9 +619,11 @@ function buildChatSystemPrompt({source,analysis,sourceIndex,userPrompt='',wordCo
   return sections.join('\n\n');
 }
 
-async function chatWithIndex({source,analysis,sourceIndex,config,userPrompt='',wordCount='',messages=[],signal,onProgress,chatImpl=automation.chat}){
-  if(!source?.path)throw new Error('请先上传或导入原片。');
-  if(!sourceIndex?.chapters?.length&&!analysis?.segments?.length){
+async function chatWithIndex({source,sources,analysis,analysesByPath,sourceIndex,config,userPrompt='',wordCount='',messages=[],signal,onProgress,chatImpl=automation.chat}){
+  const list=Array.isArray(sources)&&sources.length?sources:(source?.path?[source]:[]);
+  if(!list.length)throw new Error('请先上传或导入原片。');
+  const hasDialogue=Boolean(analysis?.segments?.length)||(Array.isArray(analysesByPath)?analysesByPath.some(a=>a?.segments?.length):Object.values(analysesByPath||{}).some(a=>a?.segments?.length));
+  if(!sourceIndex?.chapters?.length&&!hasDialogue){
     throw new Error('请先点击「建立原片索引」，建好后即可在对话框中连续创作文案。');
   }
   if(!config?.baseUrl||!config?.model)throw new Error('请先在「模型配置」填写服务地址和模型名称。');
@@ -501,8 +635,10 @@ async function chatWithIndex({source,analysis,sourceIndex,config,userPrompt='',w
     throw new Error('请输入你的创作要求。');
   }
   const systemPrompt=buildChatSystemPrompt({
-    source,
+    source:list[0],
+    sources:list,
     analysis,
+    analysesByPath,
     sourceIndex,
     userPrompt,
     wordCount,
@@ -556,6 +692,7 @@ module.exports={
   formatDialogueIndex,
   generateScript,
   indexSource,
+  indexSources,
   buildChatSystemPrompt,
   chatWithIndex,
 };
