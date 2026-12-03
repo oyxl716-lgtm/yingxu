@@ -7,8 +7,9 @@ const defaultPoster=engine.poster;
 const automation=require('./automation.cjs');
 const {concurrent}=require('./concurrent.cjs');
 const {samePath}=require('./multi-source.cjs');
+const videoChunks=require('./video-chunks.cjs');
 
-const INDEX_VERSION=3;
+const INDEX_VERSION=4;
 
 const FORMAT_CONTRACT=`
 【最终输出格式硬性规范 — 必须严格遵守】
@@ -495,6 +496,50 @@ async function indexSource({source,analysis,backgroundNotes='',config,cacheDir,f
         }).catch(()=>{});
       }
     }
+  }else if(await videoChunks.isRealSourceFile(source)&&ffmpeg&&await videoChunks.probeInlineVideoSupport({config,ffmpeg,cacheDir,signal,chatImpl})){
+    const vRes=await videoChunks.indexSourceWithVideoChunks({
+      source,
+      fingerprint:fp,
+      analysis,
+      backgroundNotes:cleanBg,
+      config,
+      cacheDir,
+      ffmpeg,
+      force,
+      signal,
+      onProgress,
+      chatImpl,
+      workerImpl,
+    });
+    const chapters=vRes.chapters;
+    let overview='';
+    if(chapters.length>1||Boolean(cleanBg)){
+      const chText=chapters.map((c,i)=>`【第 ${i+1} 部分 ${c.label}】\n${c.summary}`).join('\n\n');
+      const subs=formatDialogueIndex(analysis,22000);
+      const ov=await buildStoryOverview({
+        sources:[source],
+        chaptersText:chText,
+        subtitles:subs,
+        backgroundNotes:cleanBg,
+        config,
+        cacheDir,
+        cacheKey,
+        force,
+        signal,
+        onProgress,
+        chatImpl,
+      });
+      overview=ov.overview;
+    }
+    result={
+      version:INDEX_VERSION,
+      fingerprint:fp,
+      mode:'openai-video-chunks',
+      model:config.model,
+      createdAt:Date.now(),
+      ...(overview?{overview}:{}),
+      chapters,
+    };
   }else{
     const totalSamples=Math.min(144,Math.max(12,Math.ceil(source.duration/18)));
     const batchSize=12;

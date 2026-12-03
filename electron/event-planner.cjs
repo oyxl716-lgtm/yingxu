@@ -4,7 +4,8 @@ const {ModelJsonError,requestJson,integer}=require('./model-json.cjs');
 const {concurrent}=require('./concurrent.cjs');
 const {resolveVirtualTime,sourceBoundEnd}=require('./multi-source.cjs');
 const clipIndex=require('./clip-index.cjs');
-const VERSION=12;
+const videoChunks=require('./video-chunks.cjs');
+const VERSION=13;
 const hash=value=>crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 function groupRows(rows){
   const groups=[];
@@ -137,6 +138,51 @@ async function loadWriterChapters(cacheDir,fingerprint,offset=0){
     summary:String(ch.summary||'').trim(),
   })).filter(ch=>Number.isFinite(ch.start)&&Number.isFinite(ch.end)&&ch.end>ch.start&&ch.summary);
 }
+async function loadSingleSourceVisuals(src,fp,project,config,cacheDir,{signal,onProgress,offset=0,indexLabel=''}){
+  const cacheFile=path.join(cacheDir,`scene-index-${hash([2,fp,config.baseUrl,config.model,project.script?.text])}.json`);
+  let entryScenes;
+  try{const saved=JSON.parse(await fs.readFile(cacheFile,'utf8'));entryScenes=saved.scenes;}catch{}
+  if(!Array.isArray(entryScenes)||!entryScenes.length){
+    const cards=await videoChunks.loadSceneCards(cacheDir,fp);
+    if(cards?.scenes?.length)entryScenes=cards.scenes;
+  }
+  if(!Array.isArray(entryScenes)||!entryScenes.length){
+    const cutFile=path.join(cacheDir,`scene-cuts-2-${fp}.json`);
+    try{entryScenes=JSON.parse(await fs.readFile(cutFile,'utf8'));}catch{
+      onProgress({progress:.21,label:indexLabel?`检测原片切镜位置（${indexLabel}）`:'检测原片切镜位置（本地处理）'});
+      const cut=await a.worker({action:'scenes',path:src.path,duration:src.duration,ffmpeg:e.findTool('ffmpeg')},{signal,onProgress:event=>onProgress({...event,progress:.21})});
+      entryScenes=cut.scenes.map((scene,id)=>({...scene,id}));
+      await fs.writeFile(cutFile,JSON.stringify(entryScenes));
+    }
+  }
+  let chapters=await loadWriterChapters(cacheDir,fp,offset);
+  const hasDescriptions=Array.isArray(entryScenes)&&entryScenes.some(sc=>typeof sc.description==='string'&&sc.description.trim());
+  const ffmpegTool=e.findTool('ffmpeg');
+  if(!hasDescriptions&&process.env.YINGXU_DISABLE_VIDEO_INDEX!=='1'&&await videoChunks.isRealSourceFile(src)&&ffmpegTool&&await videoChunks.probeInlineVideoSupport({config,ffmpeg:ffmpegTool,cacheDir,signal})){
+    try{
+      const srcAnalysis={segments:(project.analysis?.source?.segments||[]).filter(seg=>!indexLabel||(seg.end>=offset&&seg.start<=offset+(src.duration||0))).map(seg=>indexLabel?{...seg,start:Math.max(0,seg.start-offset),end:Math.max(0,seg.end-offset)}:seg)};
+      const vRes=await videoChunks.indexSourceWithVideoChunks({
+        source:src,
+        fingerprint:fp,
+        analysis:srcAnalysis,
+        backgroundNotes:project.backgroundNotes||'',
+        config,
+        cacheDir,
+        ffmpeg:ffmpegTool,
+        signal,
+        onProgress:ev=>onProgress({progress:.18+.04*(ev?.progress||0),label:ev?.label||'正在通过连续视频构建全片逐镜索引'}),
+      });
+      if(Array.isArray(vRes?.scenes)&&vRes.scenes.length)entryScenes=vRes.scenes;
+      if(!chapters.length&&Array.isArray(vRes?.chapters)){
+        chapters=vRes.chapters.map(ch=>({start:Number(ch.start||0)+offset,end:Number(ch.end||0)+offset,summary:String(ch.summary||'').trim()}));
+      }
+    }catch(error){
+      if(signal?.aborted)throw error;
+    }
+  }
+  return {scenes:entryScenes||[],chapters};
+}
+
 async function sourceReferences(project,config,cacheDir,{signal,onProgress,modelsDir,bundledModelsDir}){
   const virtualEntries=project.source?._virtualSources;
   if(Array.isArray(virtualEntries)&&virtualEntries.length){
@@ -147,25 +193,15 @@ async function sourceReferences(project,config,cacheDir,{signal,onProgress,model
       const src=entry.source;
       const fp=await a.fingerprint(src.path);
       fps.push(fp);
-      const chs=await loadWriterChapters(cacheDir,fp,entry.offset);
-      for(const ch of chs){
+      const loaded=await loadSingleSourceVisuals(src,fp,project,config,cacheDir,{
+        signal,onProgress,offset:entry.offset,indexLabel:`${entry.index+1}/${virtualEntries.length} ${src.name}`,
+      });
+      for(const ch of loaded.chapters){
         const start=Math.max(entry.offset,Math.min(entry.end,ch.start));
         const end=Math.max(start,Math.min(entry.end,ch.end));
         if(end>start)chapters.push({start,end,summary:ch.summary});
       }
-      const cacheFile=path.join(cacheDir,`scene-index-${hash([2,fp,config.baseUrl,config.model,project.script?.text])}.json`);
-      let entryScenes;
-      try{const saved=JSON.parse(await fs.readFile(cacheFile,'utf8'));entryScenes=saved.scenes;}catch{}
-      if(!Array.isArray(entryScenes)||!entryScenes.length){
-        const cutFile=path.join(cacheDir,`scene-cuts-2-${fp}.json`);
-        try{entryScenes=JSON.parse(await fs.readFile(cutFile,'utf8'));}catch{
-          onProgress({progress:.21,label:`检测原片切镜位置（${entry.index+1}/${virtualEntries.length} ${src.name}）`});
-          const cut=await a.worker({action:'scenes',path:src.path,duration:src.duration,ffmpeg:e.findTool('ffmpeg')},{signal,onProgress:event=>onProgress({...event,progress:.21})});
-          entryScenes=cut.scenes.map((scene,id)=>({...scene,id}));
-          await fs.writeFile(cutFile,JSON.stringify(entryScenes));
-        }
-      }
-      for(const sc of entryScenes){
+      for(const sc of loaded.scenes){
         const start=Math.max(entry.offset,Math.min(entry.end,entry.offset+sc.start));
         const end=Math.max(start,Math.min(entry.end,entry.offset+sc.end));
         if(end>start)scenes.push({...sc,id:scenes.length,start,end,sourceIndex:entry.index,sourcePath:src.path});
@@ -177,24 +213,11 @@ async function sourceReferences(project,config,cacheDir,{signal,onProgress,model
     return {fingerprint:hash(fps),scenes,chapters,clip};
   }
   const fingerprint=await a.fingerprint(project.source.path);
-  const chapters=await loadWriterChapters(cacheDir,fingerprint,0);
-  const cacheFile=path.join(cacheDir,`scene-index-${hash([2,fingerprint,config.baseUrl,config.model,project.script?.text])}.json`);
-  let scenes;
-  try{const saved=JSON.parse(await fs.readFile(cacheFile,'utf8'));scenes=saved.scenes;}catch{}
-  // Existing visual descriptions are useful, but never require a full visual scan.
-  if(!Array.isArray(scenes)||!scenes.length){
-    const cutFile=path.join(cacheDir,`scene-cuts-2-${fingerprint}.json`);
-    try{scenes=JSON.parse(await fs.readFile(cutFile,'utf8'));}catch{
-      onProgress({progress:.21,label:'检测原片切镜位置（本地处理）'});
-      const cut=await a.worker({action:'scenes',path:project.source.path,duration:project.source.duration,ffmpeg:e.findTool('ffmpeg')},{signal,onProgress:event=>onProgress({...event,progress:.21})});
-      scenes=cut.scenes.map((scene,id)=>({...scene,id}));
-      await fs.writeFile(cutFile,JSON.stringify(scenes));
-    }
-  }
+  const loaded=await loadSingleSourceVisuals(project.source,fingerprint,project,config,cacheDir,{signal,onProgress});
   let clip=null;
-  try{clip=await clipIndex.ensureClipIndex(project,scenes,cacheDir,{modelsDir,bundledModelsDir,signal,onProgress});}
+  try{clip=await clipIndex.ensureClipIndex(project,loaded.scenes,cacheDir,{modelsDir,bundledModelsDir,signal,onProgress});}
   catch(error){if(signal?.aborted)throw error;}
-  return {fingerprint,scenes,chapters,clip};
+  return {fingerprint,scenes:loaded.scenes,chapters:loaded.chapters,clip};
 }
 function rangesFrom(value,groups,duration){
   if(!Array.isArray(value?.groups)||value.groups.length!==groups.length)return;
@@ -216,7 +239,7 @@ function rangesFrom(value,groups,duration){
 }
 async function locateGroups(project,groups,config,references,options){
   const {allowFallback=false,...chatOptions}=options||{};
-  const sceneVisual=references.scenes.filter(scene=>scene.description).map(scene=>`${scene.start.toFixed(1)}:${scene.description.slice(0,72)}`).join('\n');
+  const sceneVisual=references.scenes.filter(scene=>scene.description).map(scene=>`${scene.start.toFixed(1)}-${scene.end.toFixed(1)}:${scene.setting?`[${scene.setting}]`:''}${scene.description.slice(0,84)}`).join('\n');
   const chapterVisual=Array.isArray(references.chapters)&&references.chapters.length
     ?references.chapters.map(ch=>`[${ch.start.toFixed(0)}s-${ch.end.toFixed(0)}s]: ${ch.summary.replace(/\s+/g,' ').slice(0,1200)}`).join('\n'):'';
   const visual=[chapterVisual,sceneVisual].filter(Boolean).join('\n');
