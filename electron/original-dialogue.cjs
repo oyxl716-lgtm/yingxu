@@ -243,9 +243,11 @@ function restoreDialogue(project, aiHits = null) {
   const chars = sourceTimedChars(project);
 
   const slots = new Map();
+  const insertedClips = [];
   const unmatched = [];
   let rowCursor = 0;
   let inserted = 0;
+  let prevOrigEnd = 0;
 
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
@@ -266,7 +268,8 @@ function restoreDialogue(project, aiHits = null) {
       }
     }
 
-    const near = clips[Math.min(slot, clips.length - 1)]?.start || 0;
+    const slotNear = clips[Math.min(slot, clips.length - 1)]?.start || 0;
+    const near = prevOrigEnd > 0 && (!slotNear || Math.abs(slotNear - prevOrigEnd) < 60) ? prevOrigEnd : slotNear;
     const hit = locateQuote(part.text, chars, near) || (aiHits instanceof Map ? aiHits.get(i) : null);
     if (!hit) {
       const prevNarration = parts.slice(0, i).reverse().find(p => p.kind === 'narration')?.text || '';
@@ -279,9 +282,34 @@ function restoreDialogue(project, aiHits = null) {
       unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text });
       continue;
     }
-    const start = Math.max(entry.offset, Math.floor((completed.start - 0.08) * 30) / 30);
-    const end = Math.min(Math.floor(entry.end * 30), Math.ceil((completed.end + 0.12) * 30)) / 30;
-    if (end <= start) {
+    let start = Math.max(entry.offset, Math.floor((completed.start - 0.08) * 30) / 30);
+    let end = Math.min(Math.floor(entry.end * 30), Math.ceil((completed.end + 0.12) * 30)) / 30;
+
+    // Prevent consecutive original-dialogue clips from replaying overlapping audio.
+    let skipDuplicate = false;
+    for (const prev of insertedClips) {
+      if (Math.min(prev.end, end) - Math.max(prev.start, start) <= 0.15) continue;
+      if (start >= prev.start + 0.6 && start < prev.end) {
+        if (end <= prev.end + 0.25) {
+          // Previous clip swallowed into this line's start: trim previous clip tail cleanly at this clip's start.
+          prev.end = start;
+        } else {
+          // Partial tail overlap: either trim previous tail (if long) or advance this start cleanly.
+          if (start - prev.start >= 1.2 && prev.end - start <= 1.8) prev.end = start;
+          else start = prev.end;
+        }
+      } else if (start < prev.start + 0.6 && end > prev.end + 0.45) {
+        start = prev.end;
+      } else if (start < prev.end && end <= prev.end + 0.25) {
+        skipDuplicate = true;
+        break;
+      }
+    }
+    if (skipDuplicate) {
+      inserted++;
+      continue;
+    }
+    if (end - start < 0.25) {
       unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text });
       continue;
     }
@@ -295,6 +323,8 @@ function restoreDialogue(project, aiHits = null) {
     };
     if (!slots.has(slot)) slots.set(slot, []);
     slots.get(slot).push(clip);
+    insertedClips.push(clip);
+    prevOrigEnd = Math.max(prevOrigEnd, end);
     inserted++;
   }
 
@@ -448,7 +478,10 @@ async function locateUnmatchedWithModel(project, unmatchedItems, chatFn, config,
       if (id < 0 || id >= items.length || record?.startSec === null || record?.endSec === null) continue;
       const startSec = Number(record.startSec), endSec = Number(record.endSec);
       if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec || endSec - startSec > 40) continue;
-      const matchedSegs = segments.filter(s => s.end > startSec - 0.6 && s.start < endSec + 0.6);
+      let matchedSegs = segments.filter(s => Math.min(s.end, endSec) - Math.max(s.start, startSec) > 0.15);
+      if (!matchedSegs.length) matchedSegs = segments.filter(s => s.end > startSec - 0.15 && s.start < endSec + 0.15);
+      while (matchedSegs.length > 1 && sharedCharCount(items[id].text, matchedSegs[0].text, true) === 0) matchedSegs = matchedSegs.slice(1);
+      while (matchedSegs.length > 1 && sharedCharCount(items[id].text, matchedSegs[matchedSegs.length - 1].text, true) === 0) matchedSegs = matchedSegs.slice(0, -1);
       if (!matchedSegs.length) continue;
       const span = matchedSegs[matchedSegs.length - 1].end - matchedSegs[0].start;
       if (!Number.isFinite(span) || span <= 0 || span > 40) continue;

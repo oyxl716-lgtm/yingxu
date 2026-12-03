@@ -190,3 +190,41 @@ test('locateQuote handles anchored 3-char quotes safely and guards malformed cha
   assert.ok(nearHit&&nearHit.start>=1069&&nearHit.end<=1071);
   assert.doesNotThrow(()=>locateQuote('中国空军没有俘虏',[{start:0,end:2,text:'中国空军没有俘虏'}]));
 });
+
+test('restoreDialogue trims/advances consecutive overlapping quotes so rapid dialogue never replays the same line',()=>{
+  const script=[
+    '原画：',
+    '张石匠：“回来，别拦着她！”',
+    '小环：“我走就走！”',
+    '张石匠：“叫她走！”',
+    '小环：“有什么了不起的，我就看看你们将来生什么样的狼崽子！”',
+    '说完她跨出了院门。',
+  ].join('\n');
+  const segments=[
+    {start:929.26,end:930.82,text:'我撞死到这儿'},
+    {start:930.82,end:932.60,text:'回来别拉着她'},
+    {start:932.60,end:933.66,text:'我走就走'},
+    {start:933.66,end:934.32,text:'让她走'},
+    {start:934.32,end:938.72,text:'有什么了不起的我就看看你们将来生什么样的狼崽子'},
+  ];
+  const project={
+    source:{duration:2400,hasAudio:true},
+    settings:{audio:'story'},
+    script:{text:script},
+    analysis:{source:{segments}},
+    matches:[{id:'m1',text:'说完她跨出了院门。',scriptText:'说完她跨出了院门。',voiceStart:0,voiceEnd:2,selected:0,candidates:[{start:939,end:941}]}],
+    clips:[{id:'c1',matchId:'m1',start:939,end:941,label:'说完她跨出了院门。'}],
+  };
+  const aiHits=new Map([
+    [0,{start:929.26,end:933.66}],
+    [1,{start:932.60,end:933.66}],
+    [2,{start:932.60,end:935.70}],
+    [3,{start:934.32,end:938.72}],
+  ]);
+  const res=restoreDialogue(project,aiHits);
+  const orig=res.project.clips.filter(c=>c.audioRole==='original');
+  assert.ok(orig.length>=3);
+  for(let i=1;i<orig.length;i++){
+    assert.ok(orig[i].start>=orig[i-1].end-0.05,`original clip ${i} (${orig[i].start}) must not overlap prev (${orig[i-1].end})`);
+  }
+});
