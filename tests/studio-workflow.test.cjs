@@ -355,6 +355,46 @@ test('loadWriterChapters loads matching cached chapter visual facts',async()=>{
   }finally{await fs.rm(dir,{recursive:true,force:true});}
 });
 
+test('planRows invalidates cached group plans when writer-source-index chapters are re-indexed',async t=>{
+  const a=require('../electron/automation.cjs');
+  const s=require('../electron/scene-index.cjs');
+  const {planRows}=require('../electron/event-planner.cjs');
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'yx-plan-reindex-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const source=path.join(root,'src.mp4'),voice=path.join(root,'voice.wav');
+  await fs.writeFile(source,'source-video');
+  await fs.writeFile(voice,'voice-audio');
+  const fp=await a.fingerprint(source);
+  await fs.writeFile(path.join(root,`scene-cuts-2-${fp}.json`),JSON.stringify([{id:0,start:0,end:20},{id:1,start:20,end:40}]));
+  await fs.writeFile(path.join(root,'writer-source-index-v1.json'),JSON.stringify({
+    version:3,fingerprint:fp,chapters:[{start:0,end:40,summary:'初版章节摘要'}],
+  }));
+  const project={source:{path:source,duration:40},voice:{path:voice,duration:2},script:{text:'进门。'},analysis:{source:{model:'small',segments:[]},voice:{model:'small'}}};
+  const rows=[{text:'进门。',scriptText:'进门。',voiceStart:0,voiceEnd:2,candidates:[]}];
+  let chatCalls=0;
+  t.mock.method(s,'contact',async()=>({type:'image_url',image_url:{url:'data:image/jpeg;base64,test'}}));
+  t.mock.method(a,'chat',async(_cfg,msgs)=>{
+    chatCalls++;
+    const content=msgs[0].content,text=typeof content==='string'?content:content[0].text;
+    if(text.startsWith('你是影视解说剪辑师。先按'))return '{"groups":[{"id":0,"ranges":[{"start":0,"end":40}]}]}';
+    return '{"results":[{"id":0,"start":5,"confidence":"high","reason":"截图中正在进门"}]}';
+  });
+  const cfg={baseUrl:'https://example.invalid',model:'test'};
+  const r1=await planRows(project,rows,cfg,root);
+  assert.equal(r1.cachedGroups,0);
+  const callsAfterRun1=chatCalls;
+  const r2=await planRows(project,rows,cfg,root);
+  assert.equal(r2.cachedGroups,1);
+  assert.equal(chatCalls,callsAfterRun1,'identical chapter index should hit cache');
+  await new Promise(r=>setTimeout(r,20));
+  await fs.writeFile(path.join(root,'writer-source-index-v1.json'),JSON.stringify({
+    version:3,fingerprint:fp,chapters:[{start:0,end:40,summary:'重新索引后的新章节摘要'}],
+  }));
+  const r3=await planRows(project,rows,cfg,root);
+  assert.equal(r3.cachedGroups,0,'updated chapter index should invalidate stale event-plan cache');
+  assert.ok(chatCalls>callsAfterRun1);
+});
+
 test('scriptWriter formats placeholders, cleans fences, and handles OpenAI frames flow',async()=>{
   assert.equal(isGoogleOfficial('https://generativelanguage.googleapis.com/v1beta/openai'),true);
   assert.equal(isGoogleOfficial('https://api.openlux.ai/v1'),false);

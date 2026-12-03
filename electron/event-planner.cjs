@@ -487,8 +487,9 @@ async function planRows(project,rows,config,cacheDir,{signal,onProgress=()=>{},c
   const references=await sourceReferences(project,config,cacheDir,{signal,onProgress,modelsDir,bundledModelsDir});
   references.reserved=require('./original-dialogue.cjs').collectReservedIntervals(project,aiDialogueHits);
   const voiceFingerprint=await a.fingerprint(project.voice.path);
+  const chaptersHash=references.chapters?.length?hash(references.chapters):'';
   const prepared=await concurrent(groups,async(group,_i,taskSignal)=>{
-    const key=hash([VERSION,references.fingerprint,voiceFingerprint,config.baseUrl,config.model,project.analysis.source.model,project.analysis.voice.model,group.context,group.rows.map(row=>[row.text,row.voiceStart,row.voiceEnd,row.previousText,row.nextText])]);
+    const key=hash([VERSION,references.fingerprint,chaptersHash,voiceFingerprint,config.baseUrl,config.model,project.analysis.source.model,project.analysis.voice.model,group.context,group.rows.map(row=>[row.text,row.voiceStart,row.voiceEnd,row.previousText,row.nextText])]);
     group.cacheFile=path.join(cacheDir,`event-plan-${key}.json`);
     group.locationFile=path.join(cacheDir,`event-location-1-${key}.json`);
     group.assets=path.join(cacheDir,`event-assets-${key}`);
