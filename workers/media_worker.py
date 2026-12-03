@@ -24,12 +24,29 @@ def model_paths(req=None):
             if direct.exists():found[name]=str(direct.parent);break
     return found
 
+def clip_model_path(req=None):
+    req=req or {}
+    roots=[]
+    for candidate in (req.get('bundledModelsDir'),req.get('modelsDir'),str(Path.home()/'.cache/huggingface/hub')):
+        if candidate:
+            p=Path(candidate)
+            if p.exists() and p not in roots:roots.append(p)
+    for root in roots:
+        direct=root/'chinese-clip-vit-base-patch16'
+        if (direct/'onnx/model_quantized.onnx').exists() and (direct/'tokenizer.json').exists():
+            return direct
+        snap=next((root/'models--Xenova--chinese-clip-vit-base-patch16'/'snapshots').glob('*/onnx/model_quantized.onnx'),None)
+        if snap and (snap.parent.parent/'tokenizer.json').exists():
+            return snap.parent.parent
+    return None
+
 def status(req=None):
     req=req or {}
     found=model_paths(req)
     ffmpeg_ok=bool((req.get('ffmpeg') and Path(req['ffmpeg']).exists()) or shutil.which('ffmpeg'))
     return dict(asr=bool(importlib.util.find_spec('faster_whisper')),
                 draft=bool(importlib.util.find_spec('pyJianYingDraft')),
+                clip=bool(importlib.util.find_spec('onnxruntime') and importlib.util.find_spec('tokenizers') and clip_model_path(req)),
                 ffmpeg=ffmpeg_ok,
                 models=list(found),
                 missingModels=[n for n in ('tiny','small','large-v3') if n not in found],
@@ -150,6 +167,241 @@ def scenes(req):
             result.append(dict(start=start,end=start+12));start+=12
         result.append(dict(start=start,end=b))
     return dict(scenes=result)
+
+_CLIP_RUNTIME={}
+_CLIP_INDEX_CACHE={}
+
+def ensure_clip_model(req=None):
+    existing=clip_model_path(req)
+    if existing:return existing
+    if req and req.get('autoDownload') is False:
+        raise RuntimeError('未找到本地 Chinese-CLIP 画面检索模型。')
+    import urllib.request
+    req=req or {}
+    dest_root=Path(req.get('modelsDir') or (Path.home()/'.cache/huggingface/hub'))
+    target=dest_root/'chinese-clip-vit-base-patch16'
+    (target/'onnx').mkdir(parents=True,exist_ok=True)
+    files=['config.json','preprocessor_config.json','tokenizer.json','tokenizer_config.json','vocab.txt','special_tokens_map.json','onnx/model_quantized.onnx']
+    emit('progress',progress=0.02,label='首次匹配正在下载开源画面理解模型（Chinese-CLIP，约 182 MB）')
+    for idx,rel in enumerate(files):
+        out=target/rel
+        if out.exists() and out.stat().st_size>64:continue
+        tmp=out.with_suffix(out.suffix+'.part')
+        ok=False;last_err=None
+        for host in ('https://huggingface.co','https://hf-mirror.com'):
+            url=f'{host}/Xenova/chinese-clip-vit-base-patch16/resolve/main/{rel}'
+            try:
+                r=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0'})
+                with urllib.request.urlopen(r,timeout=60) as resp,tmp.open('wb') as f:
+                    shutil.copyfileobj(resp,f,1024*256)
+                tmp.replace(out)
+                ok=True;break
+            except Exception as exc:
+                last_err=exc
+                try:tmp.unlink(missing_ok=True)
+                except Exception:pass
+        if not ok:
+            raise RuntimeError(f'下载 Chinese-CLIP 模型文件 {rel} 失败：{last_err}')
+        emit('progress',progress=0.02+0.16*(idx+1)/len(files),label=f'下载画面理解模型（{idx+1}/{len(files)}）')
+    return target
+
+def _get_clip_runtime(model_dir):
+    key=str(model_dir)
+    if key in _CLIP_RUNTIME:return _CLIP_RUNTIME[key]
+    import onnxruntime as ort
+    from tokenizers import Tokenizer
+    sess_opts=ort.SessionOptions()
+    sess_opts.intra_op_num_threads=max(2,min(8,(os.cpu_count() or 4)))
+    sess=ort.InferenceSession(str(Path(model_dir)/'onnx/model_quantized.onnx'),sess_options=sess_opts,providers=['CPUExecutionProvider'])
+    tok=Tokenizer.from_file(str(Path(model_dir)/'tokenizer.json'))
+    tok.enable_padding(pad_id=0)
+    tok.enable_truncation(max_length=52)
+    _CLIP_RUNTIME[key]=(sess,tok)
+    return sess,tok
+
+def _scene_for_time(scenes,t):
+    lo,hi=0,len(scenes)-1
+    while lo<=hi:
+        mid=(lo+hi)//2
+        sc=scenes[mid]
+        if t<sc['start']:hi=mid-1
+        elif t>=sc['end']:lo=mid+1
+        else:return int(sc.get('id',mid))
+    return int(scenes[-1].get('id',len(scenes)-1)) if scenes else 0
+
+def clip_index(req):
+    import av,numpy as np
+    from PIL import Image
+    model_dir=ensure_clip_model(req)
+    sess,_tok=_get_clip_runtime(model_dir)
+    video_path=req['path']
+    duration=float(req['duration'])
+    scenes=req.get('scenes') or []
+    out_path=Path(req['output'])
+    out_path.parent.mkdir(parents=True,exist_ok=True)
+
+    emit('progress',progress=0.05,label='正在读取原片关键帧以建立视觉向量索引')
+    frames=[]
+    covered_scenes=set()
+    container=av.open(video_path)
+    try:
+        stream=container.streams.video[0]
+        stream.thread_type='AUTO'
+        stream.codec_context.skip_frame='NONKEY'
+        last_t=-999.0
+        min_gap=max(1.5,duration/900.0)
+        for dec in container.decode(stream):
+            t=float(dec.time) if dec.time is not None else 0.0
+            if t<0 or t>=duration:continue
+            if t-last_t<min_gap:continue
+            last_t=t
+            sc_id=_scene_for_time(scenes,t) if scenes else int(t/10)
+            covered_scenes.add(sc_id)
+            img=dec.to_image().resize((224,224),Image.BILINEAR)
+            arr=np.asarray(img,dtype=np.float32)/255.0
+            frames.append((t,sc_id,arr.transpose(2,0,1)))
+            if len(frames)%40==0:
+                emit('progress',progress=min(0.45,0.05+0.40*(t/max(1.0,duration))),label=f'正在抽帧 {int(t//60):02}:{int(t%60):02}')
+
+        # Fill any physical shot >= 1.2s missed between GOP keyframes so short actions stay indexed.
+        stream.codec_context.skip_frame='DEFAULT'
+        tb=float(stream.time_base)
+        missing=[sc for sc in scenes if int(sc.get('id',-1)) not in covered_scenes and (sc['end']-sc['start'])>=1.2]
+        budget=max(0,1100-len(frames))
+        if len(missing)>budget and budget>0:
+            step=len(missing)/budget
+            missing=[missing[int(i*step)] for i in range(budget)]
+        for sc in missing[:budget]:
+            mid=max(0.0,min(duration-0.05,(sc['start']+sc['end'])*0.5))
+            pts=int(mid/tb)
+            try:
+                container.seek(pts,any_frame=False,backward=True,stream=stream)
+                picked=None
+                for dec in container.decode(stream):
+                    picked=dec
+                    if dec.time is None or dec.time>=mid-0.04:break
+                if picked is not None:
+                    img=picked.to_image().resize((224,224),Image.BILINEAR)
+                    arr=np.asarray(img,dtype=np.float32)/255.0
+                    frames.append((mid,int(sc.get('id',0)),arr.transpose(2,0,1)))
+            except Exception:
+                pass
+    finally:
+        container.close()
+
+    if not frames:
+        raise RuntimeError('未能从原片解码出任何有效画面帧。')
+    frames.sort(key=lambda x:x[0])
+    times=np.array([x[0] for x in frames],dtype=np.float32)
+    scene_ids=np.array([x[1] for x in frames],dtype=np.int32)
+    imgs=[x[2] for x in frames]
+
+    mean=np.array([0.48145466,0.4578275,0.40821073],dtype=np.float32).reshape(1,3,1,1)
+    std=np.array([0.26862954,0.26130258,0.27577711],dtype=np.float32).reshape(1,3,1,1)
+    dummy_ids=np.array([[101,102]],dtype=np.int64)
+    dummy_mask=np.array([[1,1]],dtype=np.int64)
+    embs=[]
+    batch_size=24
+    total=len(imgs)
+    for i in range(0,total,batch_size):
+        batch=(np.stack(imgs[i:i+batch_size])-mean)/std
+        out=sess.run(['image_embeds'],{'input_ids':dummy_ids,'attention_mask':dummy_mask,'pixel_values':batch})[0]
+        embs.append(out)
+        if i==0 or (i+batch_size)>=total or ((i//batch_size)%3==0):
+            emit('progress',progress=0.45+0.53*min(1.0,(i+batch_size)/total),label=f'正在建立画面语义向量 {min(total,i+batch_size)} / {total}')
+    img_emb=np.vstack(embs).astype(np.float32)
+    norms=np.linalg.norm(img_emb,axis=1,keepdims=True)
+    img_emb=img_emb/np.maximum(norms,1e-8)
+
+    tmp=out_path.with_suffix('.tmp.npz')
+    np.savez_compressed(str(tmp),times=times,scene_ids=scene_ids,embeddings=img_emb.astype(np.float16))
+    tmp.replace(out_path)
+    _CLIP_INDEX_CACHE.pop(str(out_path),None)
+    return dict(output=str(out_path),count=int(len(times)),duration=duration,dim=int(img_emb.shape[1]))
+
+def _load_clip_npz(index_path):
+    p=str(index_path)
+    st=Path(p).stat()
+    cached=_CLIP_INDEX_CACHE.get(p)
+    if cached and cached[0]==st.st_mtime_ns:return cached[1]
+    import numpy as np
+    with np.load(p) as data:
+        payload=(data['times'].astype(np.float32),data['scene_ids'].astype(np.int32),data['embeddings'].astype(np.float32))
+    if len(_CLIP_INDEX_CACHE)>8:_CLIP_INDEX_CACHE.clear()
+    _CLIP_INDEX_CACHE[p]=(st.st_mtime_ns,payload)
+    return payload
+
+def clip_query(req):
+    import numpy as np
+    model_dir=ensure_clip_model(req)
+    sess,tok=_get_clip_runtime(model_dir)
+    queries=[str(q or '').strip() for q in (req.get('queries') or [])]
+    if not queries:return dict(matches=[])
+    entries=req.get('indexes') or []
+    all_times=[];all_scenes=[];all_embs=[];all_sources=[]
+    for ent in entries:
+        p=ent.get('path')
+        if not p or not Path(p).exists():continue
+        offset=float(ent.get('offset') or 0.0)
+        scene_offset=int(ent.get('sceneOffset') or 0)
+        src_idx=int(ent.get('sourceIndex') or 0)
+        times,sc_ids,embs=_load_clip_npz(p)
+        all_times.append(times+offset)
+        all_scenes.append(sc_ids+scene_offset)
+        all_embs.append(embs)
+        all_sources.append(np.full(len(times),src_idx,dtype=np.int32))
+    if not all_embs:return dict(matches=[[] for _ in queries])
+
+    v_times=np.concatenate(all_times)
+    v_scenes=np.concatenate(all_scenes)
+    v_embs=np.vstack(all_embs)
+    v_sources=np.concatenate(all_sources)
+
+    dummy_px=np.zeros((1,3,224,224),dtype=np.float32)
+    q_embs=[]
+    for i in range(0,len(queries),32):
+        chunk=[q if q else '画面' for q in queries[i:i+32]]
+        encs=tok.encode_batch(chunk)
+        q_ids=np.array([x.ids for x in encs],dtype=np.int64)
+        q_mask=np.array([x.attention_mask for x in encs],dtype=np.int64)
+        out=sess.run(['text_embeds'],{'input_ids':q_ids,'attention_mask':q_mask,'pixel_values':dummy_px})[0]
+        q_embs.append(out.astype(np.float32))
+    q_mat=np.vstack(q_embs)
+    q_mat=q_mat/np.maximum(np.linalg.norm(q_mat,axis=1,keepdims=True),1e-8)
+
+    sims=q_mat@v_embs.T
+    top_k=max(1,min(12,int(req.get('topK') or 6)))
+    min_sep=float(req.get('minSeparation') or 14.0)
+    duration=float(req.get('duration') or (float(v_times.max())+5.0 if len(v_times) else 0.0))
+
+    results=[]
+    for qi,q in enumerate(queries):
+        if not q:
+            results.append(dict(ranges=[],sceneScores={}))
+            continue
+        row=sims[qi]
+        order=np.argsort(-row)
+        picks=[]
+        for idx in order:
+            t=float(v_times[idx])
+            if all(abs(t-p['bestTime'])>=min_sep for p in picks):
+                picks.append(dict(
+                    bestTime=round(t,2),
+                    start=round(max(0.0,t-12.0),1),
+                    end=round(min(duration,t+14.0),1),
+                    score=round(float(row[idx]),4),
+                    sceneId=int(v_scenes[idx]),
+                    sourceIndex=int(v_sources[idx]),
+                ))
+                if len(picks)>=top_k:break
+        scene_scores={}
+        for idx in order[:80]:
+            sid=str(int(v_scenes[idx]))
+            sc_val=round(float(row[idx]),4)
+            if sid not in scene_scores or sc_val>scene_scores[sid]:
+                scene_scores[sid]=sc_val
+        results.append(dict(ranges=picks,sceneScores=scene_scores))
+    return dict(matches=results)
 
 def sheet(req):
     from PIL import Image,ImageDraw,ImageFont
@@ -341,7 +593,7 @@ if __name__=='__main__':
             try:
                 request=json.loads(line)
                 req_id=request.get('id')
-                res={'status':status,'asr':transcribe,'download_model':download_model,'draft':draft,'scenes':scenes,'sheet':sheet}[request['action']](request)
+                res={'status':status,'asr':transcribe,'download_model':download_model,'draft':draft,'scenes':scenes,'sheet':sheet,'clip_index':clip_index,'clip_query':clip_query}[request['action']](request)
                 sys.stdout.buffer.write((json.dumps({'id':req_id,'result':res},ensure_ascii=False)+'\n').encode('utf-8'))
                 sys.stdout.buffer.flush()
             except Exception as exc:
@@ -350,7 +602,7 @@ if __name__=='__main__':
     else:
         try:
             request=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8-sig'))
-            result={'status':status,'asr':transcribe,'download_model':download_model,'draft':draft,'scenes':scenes,'sheet':sheet}[request['action']](request)
+            result={'status':status,'asr':transcribe,'download_model':download_model,'draft':draft,'scenes':scenes,'sheet':sheet,'clip_index':clip_index,'clip_query':clip_query}[request['action']](request)
             emit('result',result=result)
         except Exception as exc:
             emit('error',error=str(exc));sys.exit(1)

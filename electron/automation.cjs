@@ -84,7 +84,7 @@ function runSheetDaemon(request,signal){
 }
 async function worker(request,{signal,onProgress=()=>{}}={}){
   if(signal?.aborted)throw new Error('已取消任务');
-  if(request?.action==='sheet'&&!stdioUnsupported){
+  if((request?.action==='sheet'||request?.action==='clip_query')&&!stdioUnsupported){
     try{return await runSheetDaemon(request,signal);}
     catch(error){
       if(signal?.aborted||error.message==='已取消任务')throw error;

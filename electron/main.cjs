@@ -415,7 +415,7 @@ const calls={
         }catch(error){if(task.signal.aborted)throw error;}
       }
       const result=await automation.autoTimeline(virtualProject,{...task,
-        arrange:config?rows=>eventPlanner.planRows(virtualProject,rows,config,analysisCache(),{...task,concurrency:4,aiDialogueHits}):null});
+        arrange:config?rows=>eventPlanner.planRows(virtualProject,rows,config,analysisCache(),{...task,concurrency:4,aiDialogueHits,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir()}):null});
       if(aiDialogueHits?.size&&result.originalDialogue?.skipped>0){
         try{
           const recovered=require('./original-dialogue.cjs').restoreDialogue(result.project,aiDialogueHits);
@@ -766,6 +766,8 @@ const calls={
           ...task,
           concurrency:4,
           aiDialogueHits,
+          modelsDir:modelsDir(),
+          bundledModelsDir:bundledModelsDir(),
           onProgress:ev=>task.onProgress({...ev,progress:0.52+(ev.progress||0)*0.36}),
         }):null,
       });
