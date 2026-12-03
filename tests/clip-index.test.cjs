@@ -12,6 +12,26 @@ test('clipIndex.buildClipQueryText cleans quotes and truncates safely',()=>{
   const q=clipIndex.buildClipQueryText({rows:[{text:'“周恩来”'},{text:'远赴印尼参加【万隆亚非会议】！'}]});
   assert.equal(q,'周恩来 远赴印尼参加 万隆亚非会议 ！');
   assert.ok(clipIndex.buildClipQueryText({rows:[{text:'一'.repeat(200)}]}).length<=96);
+  const qCustom=clipIndex.buildClipQueryText({clipQuery:'室外街头 枪响 警卫围拢掩护',rows:[{text:'原台词'}]});
+  assert.equal(qCustom,'室外街头 枪响 警卫围拢掩护');
+});
+
+test('clipIndex.rewriteClipQueries converts narration into visual CLIP terms and caches',async()=>{
+  const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'yx-clip-rewrite-'));
+  try{
+    const groups=[{rows:[{text:'这趟外交之行，'},{text:'从一开始就不太平。'}]}];
+    let calls=0;
+    const chatImpl=async()=>{calls++;return JSON.stringify({items:[{id:0,visual:'机场跑道飞机外交代表团人群'}]});};
+    await clipIndex.rewriteClipQueries(groups,{baseUrl:'https://x.invalid/v1',model:'m'},{cacheDir:tmp,chatImpl});
+    assert.equal(groups[0].clipQuery,'机场跑道飞机外交代表团人群');
+    assert.equal(calls,1);
+    const groups2=[{rows:[{text:'这趟外交之行，'},{text:'从一开始就不太平。'}]}];
+    await clipIndex.rewriteClipQueries(groups2,{baseUrl:'https://x.invalid/v1',model:'m'},{cacheDir:tmp,chatImpl});
+    assert.equal(groups2[0].clipQuery,'机场跑道飞机外交代表团人群');
+    assert.equal(calls,1,'second identical call should reuse cache');
+  }finally{
+    await fs.rm(tmp,{recursive:true,force:true});
+  }
 });
 
 test('media_worker status reports bundled Chinese-CLIP and runs real clip_index + clip_query end-to-end',async()=>{

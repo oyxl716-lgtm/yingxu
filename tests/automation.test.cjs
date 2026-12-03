@@ -113,6 +113,19 @@ test('unverified final narration uses a neighboring transition instead of an unr
   automation.connectTransitions({source:{duration:100}},rows);
   assert.equal(rows[1].candidates[rows[1].selected].start,86);
   assert.equal(rows[1].candidates[0].method,'fallback');
+
+  // With planned scenes & reserved 原画 intervals, transition must not collide with 原画.
+  const rowsReserved=[
+    {voiceStart:0,voiceEnd:4,selected:0,candidates:[{start:10,end:14}]},
+    {weak:true,voiceStart:4,voiceEnd:7,selected:0,review:{index:-1},candidates:[{start:15,end:18}]},
+  ];
+  automation.connectTransitions({
+    source:{duration:100},
+    _plannedScenes:[{id:0,start:10,end:14.2},{id:1,start:14.2,end:20},{id:2,start:30,end:40}],
+    _reservedIntervals:[{start:14.1,end:19.8}],
+  },rowsReserved);
+  const pickedStart=rowsReserved[1].candidates[rowsReserved[1].selected].start;
+  assert.ok(pickedStart>=30&&pickedStart<=40,'transition should jump to safe cut instead of reserved 原画');
 });
 
 test('weak opening of a new paragraph anchors to that paragraph instead of bleeding previous scene',()=>{

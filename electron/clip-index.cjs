@@ -1,7 +1,9 @@
 // Local Chinese-CLIP visual keyframe index & fast text-to-shot recall.
 const fs=require('node:fs/promises');
 const path=require('node:path');
+const crypto=require('node:crypto');
 const a=require('./automation.cjs');
+const {requestJson,integer}=require('./model-json.cjs');
 
 const CLIP_INDEX_VERSION=1;
 
@@ -89,9 +91,70 @@ async function ensureClipIndex(project,scenes,cacheDir,{modelsDir,bundledModelsD
 }
 
 function buildClipQueryText(group){
+  if(typeof group?.clipQuery==='string'&&group.clipQuery.trim()){
+    return group.clipQuery.trim().slice(0,96);
+  }
   const clauses=(group?.rows||[]).map(r=>String(r?.text||'').trim()).filter(Boolean);
   const joined=clauses.join(' ').replace(/[“”"'()（）【】]/g,' ').replace(/\s+/g,' ').trim();
   return joined.slice(0,96);
+}
+
+async function rewriteClipQueries(groups,config,{cacheDir,signal,chatImpl=a.chat}={}){
+  if(!Array.isArray(groups)||!groups.length||!config?.baseUrl||!config?.model)return;
+  const items=groups.map((g,idx)=>({
+    idx,
+    text:(g.rows||[]).map(r=>r.text).join(' ').slice(0,120),
+    context:String(g.context||'').slice(0,180),
+  }));
+  const key=crypto.createHash('sha1').update(JSON.stringify([1,config.model,items.map(x=>x.text)])).digest('hex');
+  const cacheFile=cacheDir?path.join(cacheDir,`clip-queries-v1-${key}.json`):null;
+  let mapping=null;
+  if(cacheFile){
+    try{
+      const saved=JSON.parse(await fs.readFile(cacheFile,'utf8'));
+      if(Array.isArray(saved?.queries)&&saved.queries.length===groups.length)mapping=saved.queries;
+    }catch{}
+  }
+  if(!mapping){
+    try{
+      const res=await requestJson(chatImpl,config,[{
+        role:'user',
+        content:`把下面的解说词改写成适合在画面图像向量库（CLIP）里搜图的具体视觉画面关键词（只保留看得见的人物/人群/地点/天气/车辆/动作/道具，去掉“没想到、从一开始就不太平”等抽象修辞；例如“周恩来赴印尼参会”→“机场停机坪飞机代表团走下舷梯”；“枪声一响，工作人员围上来死死护住”→“室外道路持枪狙击警卫扑上围拢掩护人员”）。只返回紧凑 JSON：{"items":[{"id":0,"visual":"25字以内画面词"}]}\n待改写：${JSON.stringify(items.map(x=>({id:x.idx,text:x.text})))}`,
+      }],{
+        signal,
+        maxTokens:2048,
+        temperature:0.1,
+        label:'转译视觉检索词',
+        validate:value=>{
+          if(!Array.isArray(value?.items))return undefined;
+          const byId=new Map();
+          for(const item of value.items){
+            const id=integer(item?.id);
+            if(id!==undefined&&id>=0&&id<groups.length&&typeof item?.visual==='string'&&item.visual.trim()){
+              byId.set(id,item.visual.trim().slice(0,96));
+            }
+          }
+          if(!byId.size)return undefined;
+          return items.map(x=>byId.get(x.idx)||'');
+        },
+      });
+      mapping=res;
+      if(cacheFile){
+        await fs.mkdir(cacheDir,{recursive:true});
+        const tmp=cacheFile+'.tmp';
+        await fs.writeFile(tmp,JSON.stringify({queries:mapping}),'utf8');
+        await fs.rename(tmp,cacheFile);
+      }
+    }catch(error){
+      if(signal?.aborted)throw error;
+      return;
+    }
+  }
+  if(Array.isArray(mapping)){
+    groups.forEach((g,i)=>{
+      if(typeof mapping[i]==='string'&&mapping[i].trim())g.clipQuery=mapping[i].trim();
+    });
+  }
 }
 
 async function queryGroupsWithClip(clipIndex,groups,{signal,topK=6,minSeparation=14}={}){
@@ -117,4 +180,4 @@ async function queryGroupsWithClip(clipIndex,groups,{signal,topK=6,minSeparation
   return matches;
 }
 
-module.exports={CLIP_INDEX_VERSION,indexFilePath,ensureClipIndex,buildClipQueryText,queryGroupsWithClip};
+module.exports={CLIP_INDEX_VERSION,indexFilePath,ensureClipIndex,buildClipQueryText,rewriteClipQueries,queryGroupsWithClip};

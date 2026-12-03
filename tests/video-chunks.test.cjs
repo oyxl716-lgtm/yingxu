@@ -104,4 +104,28 @@ test('videoChunks probes relay capability, encodes watermarked chunks, and build
   const project={source:{path:srcVideo,duration:4},voice:{path:voice,duration:1.5},script:{text:'行动开始。'},analysis:{source:{model:'small',segments:[]},voice:{model:'small'}}};
   await planRows(project,rows,okCfg,root);
   assert.equal(sawShotCardsInLocate,true,'locateGroups should receive full-shot scene cards built by video-chunks');
+
+  // 5. Verify encodeRangeVideoClip 2fps clip and monotonic DP alignment.
+  const rangeClip=await videoChunks.encodeRangeVideoClip({path:srcVideo,duration:4,size:stat.size},0.5,3.5,root,ffmpeg,{fps:2,width:320});
+  assert.ok(rangeClip?.image_url?.url?.startsWith('data:video/mp4;base64,'));
+});
+
+test('alignGroupsMonotonicDP prevents indoor office mis-match and enforces chronological sequence',()=>{
+  const {alignGroupsMonotonicDP}=require('../electron/event-planner.cjs');
+  const scenes=[
+    {id:0,start:0,end:20,setting:'室内暗室',description:'特务暗中商议刺杀计划',people:['叶翔之'],actions:['训话']},
+    {id:1,start:75,end:95,setting:'室外白天',description:'周恩来率代表团走在万隆机场大道',people:['周恩来'],actions:['步行']},
+    {id:2,start:155,end:175,setting:'室外白天',description:'枪声响起，警卫人员跑上来掩护周恩来',people:['周恩来','警卫'],actions:['护卫']},
+    {id:3,start:245,end:270,setting:'会场',description:'代表团稳步走入会场准备发言',people:['周恩来'],actions:['走入会场']},
+    {id:4,start:745,end:760,setting:'室内办公室',description:'工作人员站在周恩来办公桌前递文件汇报',people:['周恩来','工作人员'],actions:['汇报']},
+  ];
+  const groups=[
+    {id:0,context:'代表团到达万隆参加会议。',rows:[{text:'代表团到达万隆参加会议。',voiceStart:0,voiceEnd:2}]},
+    {id:1,context:'枪声一响，身边的工作人员立马围上来死死护住。',rows:[{text:'枪声一响，',voiceStart:2,voiceEnd:4},{text:'身边的工作人员立马围上来死死护住。',voiceStart:4,voiceEnd:7}],anchorBracket:{start:20,end:230,oneSided:'before'}},
+    {id:2,context:'说完这句话他稳稳当当往会场走。',rows:[{text:'说完这句话他稳稳当当往会场走。',voiceStart:7,voiceEnd:10}],anchorBracket:{start:235,end:410,oneSided:'after'}},
+  ];
+  alignGroupsMonotonicDP(groups,scenes,[],{source:{duration:1900},analysis:{source:{segments:[]}}});
+  assert.equal(groups[0].dpRange.sceneId,1,'diplomatic opening should align to outdoor delegation scene instead of dark room');
+  assert.equal(groups[1].dpRange.sceneId,2,'gunfire clause must align to outdoor guard ambush instead of 745s office');
+  assert.equal(groups[2].dpRange.sceneId,3,'walking to hall should advance monotonically to scene 3');
 });

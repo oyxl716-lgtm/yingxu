@@ -334,6 +334,10 @@ function matchProject(project,envelope=null){
 }
 
 function connectTransitions(project,rows){
+  const scenes=Array.isArray(project?._plannedScenes)?project._plannedScenes:(Array.isArray(project?.analysis?.scenes)?project.analysis.scenes:[]);
+  const reserved=Array.isArray(project?._reservedIntervals)?project._reservedIntervals:[];
+  const overlap=(a1,a2,b1,b2)=>Math.max(0,Math.min(a2,b2)-Math.max(a1,b1));
+  const hitsReserved=(s,e)=>reserved.some(r=>overlap(s,e,r.start,r.end)>0.35);
   for(let i=0;i<rows.length;i++){
     const row=rows[i];if(!row.weak)continue;
     const length=row.voiceEnd-row.voiceStart,previous=rows[i-1],next=rows.slice(i+1).find(r=>!r.weak);
@@ -354,8 +358,34 @@ function connectTransitions(project,rows){
       target=row.candidates[row.selected].start;
     }
     target=Math.max(0,Math.min(project.source.duration-Math.min(length,project.source.duration),target));
+    if(scenes.length){
+      const prevCand=previous?.candidates?.[previous.selected];
+      const nextCand=next?.candidates?.[next.selected];
+      const anchorSc=nextSameParagraph&&nextCand
+        ?scenes.find(sc=>nextCand.start>=sc.start-0.05&&nextCand.start<sc.end)
+        :(prevCand?scenes.find(sc=>prevCand.start>=sc.start-0.05&&prevCand.start<sc.end):null);
+      if(sameParagraphPrev&&anchorSc&&target<anchorSc.end&&(anchorSc.end-target)<Math.min(length*0.45,0.8)){
+        // Avoid flashing a brief sliver at the tail of prev scene across a cut boundary.
+        const nextCut=scenes.find(sc=>sc.start>=anchorSc.end-0.05&&sc.end-sc.start>=length);
+        if(nextCut&&!hitsReserved(nextCut.start,nextCut.start+length))target=nextCut.start;
+      }else if(nextSameParagraph&&anchorSc&&target<anchorSc.start&&anchorSc.start-target<length){
+        // Keep a transition before an active shot inside its compatible cut when room exists.
+        if(nextCand&&nextCand.start-anchorSc.start>=length&&!hitsReserved(nextCand.start-length,nextCand.start)){
+          target=nextCand.start-length;
+        }
+      }
+      if(hitsReserved(target,target+length)){
+        const prevUsed=rows.slice(0,i).map(r=>r.candidates?.[r.selected]).filter(Boolean);
+        const hitsAny=(s,e)=>hitsReserved(s,e)||prevUsed.some(u=>overlap(s,e,u.start,u.end)>0.35);
+        const safeSc=scenes.find(sc=>sc.end-sc.start>=length&&Math.abs(sc.start-target)<=90&&!hitsAny(sc.start,sc.start+length));
+        if(safeSc)target=safeSc.start;
+      }
+    }
     let nearest=-1,distance=45;
-    row.candidates.forEach((candidate,index)=>{const d=Math.abs(candidate.start-target);if(d<distance){nearest=index;distance=d;}});
+    row.candidates.forEach((candidate,index)=>{
+      if(hitsReserved(candidate.start,candidate.start+length))return;
+      const d=Math.abs(candidate.start-target);if(d<distance){nearest=index;distance=d;}
+    });
     if(nearest>=0)row.selected=nearest;
     else{
       row.candidates=[{start:target,end:Math.min(project.source.duration,target+length),score:0,method:'fallback',text:'与前后场景连续的过渡画面'},...row.candidates].slice(0,4);
@@ -457,6 +487,8 @@ async function autoTimeline(project,{review,locate,recover,arrange,signal,onProg
     require('./event-planner.cjs').stabilizeMatches(project,rows,project.analysis?.scenes||[],originalDialogue.collectReservedIntervals(project));
   }
   const result=buildTimeline({...project,matches:rows},rows);
+  delete result._plannedScenes;delete result._reservedIntervals;
+  delete project._plannedScenes;delete project._reservedIntervals;
   if(!result.clips.length)throw new Error('配音太短，无法生成时间线。');
   const alignment=narration.auditTimeline(result);
   const originalCount=result.clips.filter(c=>c.audioRole==='original').length;

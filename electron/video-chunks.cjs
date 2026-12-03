@@ -378,6 +378,45 @@ async function indexSourceWithVideoChunks({source,fingerprint,analysis,backgroun
   };
 }
 
+async function encodeRangeVideoClip(source,start,end,cacheDir,ffmpeg,{fps=2,width=480,crf=28,signal}={}){
+  if(!await isRealSourceFile(source)||!ffmpeg)return null;
+  const duration=Number(source.duration)||0;
+  const safeStart=Math.max(0,Math.min(Math.max(0,duration-0.5),Number(start)||0));
+  const safeEnd=Math.min(duration,Math.max(safeStart+0.8,Number(end)||safeStart+10));
+  const len=Number((safeEnd-safeStart).toFixed(2));
+  if(len<=0||len>120)return null;
+  await fs.mkdir(cacheDir,{recursive:true});
+  const clipKey=sha1([source.path,source.size||0,Number(safeStart.toFixed(1)),Number(safeEnd.toFixed(1)),fps,width,crf]);
+  const outFile=path.join(cacheDir,`vrange-v1-${clipKey}.mp4`);
+  try{
+    const st=await fs.stat(outFile);
+    if(st.size>512)return {type:'image_url',image_url:{url:`data:video/mp4;base64,${(await fs.readFile(outFile)).toString('base64')}`}};
+  }catch{}
+
+  const coarse=Math.max(0,safeStart-3);
+  const fine=Number((safeStart-coarse).toFixed(3));
+  const fontOpt=resolveFfmpegFontOpt();
+  const vf=`fps=${fps},scale=${width}:-2,drawtext=${fontOpt}text='%{eif\\:t+${safeStart.toFixed(2)}\\:d}s':x=8:y=8:fontsize=20:fontcolor=white:box=1:boxcolor=black@0.75:boxborderw=4`;
+  const tmpOut=`${outFile}.tmp.mp4`;
+  try{
+    await engine.run(ffmpeg,[
+      '-hide_banner','-loglevel','error','-y',
+      '-ss',String(coarse),'-i',source.path,
+      '-ss',String(fine),'-t',String(len),
+      '-vf',vf,
+      '-an','-c:v','libx264','-preset','veryfast','-crf',String(crf),'-movflags','+faststart',
+      tmpOut,
+    ],{timeout:60000,signal});
+    await fs.rename(tmpOut,outFile);
+    const b64=(await fs.readFile(outFile)).toString('base64');
+    return {type:'image_url',image_url:{url:`data:video/mp4;base64,${b64}`}};
+  }catch(error){
+    await fs.rm(tmpOut,{force:true}).catch(()=>{});
+    if(signal?.aborted)throw error;
+    return null;
+  }
+}
+
 module.exports={
   VIDEO_CHUNKS_VERSION,
   SCENE_CARDS_VERSION,
@@ -388,4 +427,5 @@ module.exports={
   prepareWatermarkedChunks,
   ensureSourceScenes,
   indexSourceWithVideoChunks,
+  encodeRangeVideoClip,
 };
