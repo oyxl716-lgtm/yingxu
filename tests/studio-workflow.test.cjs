@@ -283,6 +283,20 @@ test('stabilizeMatches prevents mid-sentence jumps, deduplicates repeats, and av
   ];
   stabilizeMatches(project,mixedRows,[{id:30,start:50,end:70},{id:31,start:275,end:290}],[]);
   assert.equal(mixedRows[1].candidates[0].start,58,'verified shot should not be pulled onto rejected prev timestamp');
+
+  // Saturated cut semantic deduplication: must move to a free compatible-setting scene instead of overlapping.
+  const packedScenes=[
+    {id:40,start:916,end:919.5,setting:'会场'},
+    {id:41,start:920,end:925,setting:'室外'},
+    {id:42,start:947,end:955,setting:'会场'},
+  ];
+  const packedRows=[
+    {text:'第一句。',scriptText:'A',voiceStart:0,voiceEnd:2,selected:0,review:{index:0},candidates:[{start:916,end:918,method:'semantic'}]},
+    {text:'第二句，',scriptText:'B',voiceStart:2,voiceEnd:4,selected:0,review:{index:0},candidates:[{start:920,end:922,method:'semantic'}]},
+    {text:'第三句。',scriptText:'C',voiceStart:4,voiceEnd:7,selected:0,review:{index:0},candidates:[{start:916,end:919,method:'semantic'}]},
+  ];
+  stabilizeMatches({source:{duration:1000}},packedRows,packedScenes,[]);
+  assert.ok(packedRows[2].candidates[0].start>=947&&packedRows[2].candidates[0].end<=955,'should resolve saturated semantic conflict to free same-setting cut instead of duplicating 916s');
 });
 
 test('hasSubjectSubstituteContradiction flags assassin dialogue substitutes on diplomatic clauses without rejecting genuine plot sentences',()=>{

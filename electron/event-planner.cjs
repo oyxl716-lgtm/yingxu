@@ -584,12 +584,29 @@ function stabilizeMatches(project,rows,scenes=[],reservedIntervals=[]){
           tryStart=nextTry;
         }
       }
-      if(!resolved&&scenes.length&&cand.method!=='semantic'){
-        const nearby=scenes.filter(item=>Math.abs(item.start-chosen)<=120)
-          .sort((x,y)=>Math.abs(x.start-chosen)-Math.abs(y.start-chosen));
+      if(!resolved&&scenes.length){
+        const sameSetting=sc=>origSc&&sc.id===origSc.id
+          ||(cand.method!=='semantic')
+          ||Boolean(origSc?.setting&&sc.setting&&sc.setting===origSc.setting);
+        const nearby=scenes
+          .filter(item=>sameSetting(item)&&Math.abs(item.start-chosen)<=(cand.method==='semantic'?90:120))
+          .sort((x,y)=>{
+            const ox=(origSc&&x.id===origSc.id)?0:1,oy=(origSc&&y.id===origSc.id)?0:1;
+            if(ox!==oy)return ox-oy;
+            return Math.abs(x.start-chosen)-Math.abs(y.start-chosen);
+          });
         for(const sc of nearby){
-          const s=Math.max(0,Math.min(maxStart,sc.start));
-          if(!conflicts(s,s+dur)){chosen=s;resolved=true;break;}
+          const candStarts=[Math.max(0,Math.min(maxStart,sc.start))];
+          for(const u of used){
+            if(u.end>sc.start&&u.end<sc.end-Math.min(dur,0.5)){
+              candStarts.push(Math.max(0,Math.min(maxStart,Number((u.end+0.05).toFixed(2)))));
+            }
+          }
+          for(const s of candStarts){
+            if(cand.method==='semantic'&&s+Math.min(dur,1.0)>sc.end+0.05)continue;
+            if(!conflicts(s,s+dur)){chosen=s;resolved=true;break;}
+          }
+          if(resolved)break;
         }
       }
     }
