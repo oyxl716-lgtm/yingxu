@@ -190,7 +190,13 @@ function locateQuote(text, chars, near = 0) {
       hits.push({ start, end, score });
     }
   }
-  hits.sort((a, b) => b.score - a.score || Math.abs(a.start - near) - Math.abs(b.start - near));
+  const rankHit=h=>{
+    if(!(near>0))return h.score;
+    const forwardBonus=h.start>=near-12?0.04:-0.04;
+    const distPenalty=Math.min(0.03,Math.abs(h.start-near)/15000);
+    return h.score+forwardBonus-distPenalty;
+  };
+  hits.sort((a,b)=>rankHit(b)-rankHit(a)||Math.abs(a.start-near)-Math.abs(b.start-near));
   return hits[0] || null;
 }
 

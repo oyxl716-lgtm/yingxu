@@ -297,6 +297,23 @@ test('stabilizeMatches prevents mid-sentence jumps, deduplicates repeats, and av
   ];
   stabilizeMatches({source:{duration:1000}},packedRows,packedScenes,[]);
   assert.ok(packedRows[2].candidates[0].start>=947&&packedRows[2].candidates[0].end<=955,'should resolve saturated semantic conflict to free same-setting cut instead of duplicating 916s');
+
+  // Mid-sentence comma micro-skips (<=2.2s) must play continuously instead of chopping every comma;
+  // same-scene consecutive chronological sentences must not jump backward.
+  const commaScenes=[
+    {id:50,start:256,end:266,setting:'室外'},
+    {id:51,start:266,end:280,setting:'室外'},
+  ];
+  const commaRows=[
+    {text:'戏台子上摆着几个麻袋，',scriptText:'长句。',voiceStart:0,voiceEnd:2.5,selected:0,review:{index:0},candidates:[{start:257.5,end:260,method:'semantic'}]},
+    {text:'里面装的全是女人，',scriptText:'长句。',voiceStart:2.5,voiceEnd:4.3,selected:0,review:{index:0},candidates:[{start:261.8,end:263.6,method:'semantic'}]},
+    {text:'一毛钱一斤。',scriptText:'长句。',voiceStart:4.3,voiceEnd:5.5,selected:0,review:{index:0},candidates:[{start:263.5,end:264.7,method:'semantic'}]},
+    {text:'新的一句往后走。',scriptText:'新句。',voiceStart:5.5,voiceEnd:7.5,selected:0,review:{index:0},candidates:[{start:258,end:260,method:'semantic'}]},
+  ];
+  stabilizeMatches({source:{duration:1000}},commaRows,commaScenes,[]);
+  assert.equal(commaRows[1].candidates[0].start,260,'comma clause should play continuously from 260s instead of 1.8s jump-cut');
+  assert.equal(commaRows[2].candidates[0].start,261.8,'next comma clause should continue smoothly from 261.8s');
+  assert.ok(commaRows[3].candidates[0].start>=263,'consecutive chronological sentence must not jump backward inside same scene');
 });
 
 test('hasSubjectSubstituteContradiction flags assassin dialogue substitutes on diplomatic clauses without rejecting genuine plot sentences',()=>{
@@ -346,6 +363,20 @@ test('attachOriginalAnchors supports one-sided before/after brackets when only o
   assert.ok(groups[1].anchorBracket.start>=20&&groups[1].anchorBracket.end<=232.7);
   assert.equal(groups[2].anchorBracket?.oneSided,'after');
   assert.ok(groups[2].anchorBracket.start>=236.6&&groups[2].anchorBracket.end<=420);
+
+  // Backstory / surrender narration right after a quote must NOT be trapped inside a post-quote one-sided bracket.
+  const backScript=[
+    '原画：',
+    '小环：“这主意是你出的？”',
+    '这会儿日本已经投降，极右分子逼着平民自杀。',
+  ].join('\n');
+  const backRows=[
+    {text:'这会儿日本已经投降，',scriptText:'这会儿日本已经投降，极右分子逼着平民自杀。',voiceStart:0,voiceEnd:2},
+    {text:'极右分子逼着平民自杀。',scriptText:'这会儿日本已经投降，极右分子逼着平民自杀。',voiceStart:2,voiceEnd:4},
+  ];
+  const backGroups=groupRows(backRows);
+  attachOriginalAnchors({source:{duration:2400},script:{text:backScript},analysis:{source:{segments:[{start:687,end:707,text:'这主意是你出的'}]}}},backGroups,new Map([[1,{start:687,end:707}]]));
+  assert.equal(backGroups[0].anchorBracket,undefined,'backstory flashback must remain free to search opening war scenes');
 });
 
 test('loadWriterChapters loads matching cached chapter visual facts',async()=>{
