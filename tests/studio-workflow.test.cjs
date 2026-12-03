@@ -293,6 +293,45 @@ test('hasSubjectSubstituteContradiction flags assassin dialogue substitutes on d
   assert.equal(hasSubjectSubstituteContradiction(sentenceForClause(paragraph,'可这趟奔着和平去的外交之行，'),'暗杀小队策划开幕式行动'),true);
   assert.equal(hasSubjectSubstituteContradiction(sentenceForClause(paragraph,'为了搅黄新中国的外交破局，'),'镜头1中杀手对话谈论暗杀与枪法'),false);
   assert.equal(hasSubjectSubstituteContradiction(sentenceForClause(paragraph,'专门冲着周恩来而来。'),'镜头3至4中商议武器检查与深夜运走'),false);
+  // Outdoor gunfire/ambush/air-raid clauses must reject indoor office briefing substitutes without combat evidence.
+  const ambush='枪声一响，身边的工作人员立马围上来死死护住，场面瞬间乱成一团。';
+  assert.equal(hasSubjectSubstituteContradiction(sentenceForClause(ambush,'枪声一响，'),'S124截图中工作人员围在周恩来身边汇报情况'),true);
+  assert.equal(hasSubjectSubstituteContradiction(sentenceForClause(ambush,'身边的工作人员立马围上来死死护住，'),'S124连续镜头展现风波刚过去的室内场景'),true);
+  assert.equal(hasSubjectSubstituteContradiction(sentenceForClause(ambush,'枪声一响，'),'S18截图中持枪人员开枪后警卫冲出掩护'),false);
+});
+
+test('attachOriginalAnchors supports one-sided before/after brackets when only one adjacent original quote matches',()=>{
+  const {attachOriginalAnchors,groupRows}=require('../electron/event-planner.cjs');
+  const scriptText=[
+    '1955年外交之行。',
+    '原画：',
+    '现场人员：“有伏击！”',
+    '枪声一响，身边的工作人员立马围上来死死护住。',
+    '原画：',
+    '周恩来：“这很正常，这种事情我们经历过很多次了。”',
+    '说完这句话，他步子没乱，继续稳稳当当往会场走。',
+    '原画：',
+    '代表：“欢迎来到万隆。”',
+  ].join('\n');
+  const rows=[
+    {text:'1955年外交之行。',scriptText:'1955年外交之行。',voiceStart:0,voiceEnd:2},
+    {text:'枪声一响，',scriptText:'枪声一响，身边的工作人员立马围上来死死护住。',voiceStart:2,voiceEnd:4},
+    {text:'身边的工作人员立马围上来死死护住。',scriptText:'枪声一响，身边的工作人员立马围上来死死护住。',voiceStart:4,voiceEnd:7},
+    {text:'说完这句话，他步子没乱，继续稳稳当当往会场走。',scriptText:'说完这句话，他步子没乱，继续稳稳当当往会场走。',voiceStart:7,voiceEnd:10},
+  ];
+  const groups=groupRows(rows);
+  const project={
+    source:{duration:1900},
+    script:{text:scriptText},
+    // Only the middle quote (232.8–236.5s) and a distant closing quote (700s) match in ASR/AI.
+    analysis:{source:{segments:[{start:232.8,end:236.5,text:'这很正常这种事情我们经历过很多次了'},{start:700,end:704,text:'欢迎来到万隆'}]}},
+  };
+  const aiHits=new Map([[4,{start:232.8,end:236.5}],[7,{start:700,end:704}]]);
+  attachOriginalAnchors(project,groups,aiHits);
+  assert.equal(groups[1].anchorBracket?.oneSided,'before');
+  assert.ok(groups[1].anchorBracket.start>=20&&groups[1].anchorBracket.end<=232.7);
+  assert.equal(groups[2].anchorBracket?.oneSided,'after');
+  assert.ok(groups[2].anchorBracket.start>=236.6&&groups[2].anchorBracket.end<=420);
 });
 
 test('loadWriterChapters loads matching cached chapter visual facts',async()=>{
