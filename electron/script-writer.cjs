@@ -3,11 +3,12 @@ const fsSync=require('node:fs');
 const path=require('node:path');
 const crypto=require('node:crypto');
 const engine=require('./engine.cjs');
+const defaultPoster=engine.poster;
 const automation=require('./automation.cjs');
 const {concurrent}=require('./concurrent.cjs');
 const {samePath}=require('./multi-source.cjs');
 
-const INDEX_VERSION=2;
+const INDEX_VERSION=3;
 
 const FORMAT_CONTRACT=`
 【最终输出格式硬性规范 — 必须严格遵守】
@@ -215,7 +216,7 @@ async function uploadGoogleVideo(filePath,apiKey,{fetchImpl=fetch,signal,onProgr
   throw new Error('等待 Google 解析视频超时。');
 }
 
-async function generateWithGoogleVideo({source,sources,analysis,analysesByPath,config,userPrompt,wordCount='',cacheDir,ffmpeg,signal,onProgress,fetchImpl=fetch}){
+async function generateWithGoogleVideo({source,sources,analysis,analysesByPath,backgroundNotes='',config,userPrompt,wordCount='',cacheDir,ffmpeg,signal,onProgress,fetchImpl=fetch}){
   const list=Array.isArray(sources)&&sources.length?sources:[source];
   const uploadedList=[];
   try{
@@ -237,7 +238,9 @@ async function generateWithGoogleVideo({source,sources,analysis,analysesByPath,c
     onProgress?.({progress:0.72,label:`正在由 ${config.model} 观看全部原片并创作文案`});
     const subtitles=formatMultiDialogueIndex(list,analysis,analysesByPath);
     const dramaName=list.map(s=>path.parse(s.name).name).join(' / ');
-    const prompt=applyTemplatePlaceholders(userPrompt,{subtitles,dramaName,wordCount});
+    const cleanBg=String(backgroundNotes||'').trim();
+    const plot=cleanBg?`【用户补充人物与背景资料（核对人名与场所请以此为参考）】\n${cleanBg}`:'';
+    const prompt=applyTemplatePlaceholders(userPrompt,{plot,subtitles,dramaName,wordCount});
     const res=await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.model)}:generateContent`,{
       method:'POST',
       headers:{'Content-Type':'application/json','X-goog-api-key':config.apiKey},
@@ -268,62 +271,46 @@ async function generateWithGoogleVideo({source,sources,analysis,analysesByPath,c
   }
 }
 
-async function generateWithOpenAiFrames({source,sources,analysis,analysesByPath,config,writerConfig,userPrompt,wordCount='',cacheDir,signal,onProgress,chatImpl=automation.chat,workerImpl=automation.worker}){
+async function generateWithOpenAiFrames({source,sources,analysis,analysesByPath,backgroundNotes='',config,writerConfig,userPrompt,wordCount='',cacheDir,ffmpeg,signal,onProgress,chatImpl=automation.chat,workerImpl=automation.worker,fetchImpl=fetch}){
   const list=Array.isArray(sources)&&sources.length?sources:[source];
-  const summaries=[];
-  for(const [vi,src] of list.entries()){
-    const perSourceBudget=Math.max(12,Math.min(72,Math.ceil((src.duration||60)/35)));
-    const totalSamples=list.length>1?Math.min(48,perSourceBudget):perSourceBudget;
-    const batchSize=12;
-    const batches=Math.ceil(totalSamples/batchSize);
-    const srcAnalysis=findAnalysisForSource(src,list.length===1?analysis:null,analysesByPath);
-    const segs=srcAnalysis?.segments||[];
-    const prefix=list.length>1?`视频 ${vi+1}/${list.length}《${path.parse(src.name).name}》`:'原片';
-
-    for(let b=0;b<batches;b++){
-      signal?.throwIfAborted();
-      const frac=(vi+(b/batches))/list.length;
-      onProgress?.({progress:0.08+0.60*frac,label:`正在抽取并阅读 ${prefix} 第 ${b+1} / ${batches} 章画面`});
-      const startIdx=b*batchSize;
-      const endIdx=Math.min(totalSamples,startIdx+batchSize);
-      const frames=[];
-      let firstTime=src.duration,lastTime=0;
-      for(let i=startIdx;i<endIdx;i++){
-        const t=Math.min(Math.max(0.5,src.duration-0.5),(i+0.5)*src.duration/totalSamples);
-        firstTime=Math.min(firstTime,t);lastTime=Math.max(lastTime,t);
-        const img=await engine.poster(src,t,cacheDir,signal);
-        const mm=String(Math.floor(t/60)).padStart(2,'0');
-        const ss=String(Math.floor(t%60)).padStart(2,'0');
-        frames.push({path:img,label:`${mm}:${ss}`});
-      }
-      const sheetPath=path.join(cacheDir,`writer-sheet-${crypto.createHash('sha1').update(JSON.stringify(frames)).digest('hex')}.jpg`);
-      try{await fs.access(sheetPath);}catch{await workerImpl({action:'sheet',frames,output:sheetPath},{signal});}
-      const imageUrl={type:'image_url',image_url:{url:'data:image/jpeg;base64,'+(await fs.readFile(sheetPath)).toString('base64')}};
-      const chapterDialogue=segs.filter(s=>s.end>=firstTime-10&&s.start<=lastTime+10)
-        .map(s=>`[${String(Math.floor(s.start/60)).padStart(2,'0')}:${String(Math.floor(s.start%60)).padStart(2,'0')}] ${s.text}`).join('\n').slice(0,4000);
-      const summary=await chatImpl(config,[{
-        role:'user',
-        content:[
-          {type:'text',text:`这是${prefix}第 ${b+1}/${batches} 部分的按时间顺序抽帧拼图。请客观记录画面中的主要人物动作、情绪冲突、场景推进与关键事件（不超过 450 字），仅列出你在图片与参考对白中看到的真实事实，不要编造。\n参考对白：\n${chapterDialogue||'(无对白信息)'}`},
-          imageUrl,
-        ],
-      }],{signal,maxTokens:1600});
-      summaries.push(`【${list.length>1?`视频 ${vi+1}《${path.parse(src.name).name}》 `:''}第 ${b+1} 部分 ${Math.floor(firstTime/60)}:${String(Math.floor(firstTime%60)).padStart(2,'0')} - ${Math.floor(lastTime/60)}:${String(Math.floor(lastTime%60)).padStart(2,'0')}】\n${summary}`);
-    }
-  }
+  const indexed=await indexSources({
+    source:list[0],
+    sources:list,
+    analysis,
+    analysesByPath,
+    backgroundNotes,
+    config,
+    cacheDir,
+    ffmpeg,
+    force:false,
+    signal,
+    onProgress:ev=>onProgress?.({...ev,progress:Math.min(0.72,(ev.progress||0)*0.72)}),
+    chatImpl,
+    workerImpl,
+    fetchImpl,
+  });
 
   const finalConfig=writerConfig||config;
   onProgress?.({progress:0.75,label:`正在由 ${finalConfig.model} 统稿撰写解说文案`});
-  const plot=summaries.join('\n\n');
+  const chapterPlot=formatChapterIndexText({sourceIndex:indexed,sources:list});
+  const cleanBg=String(backgroundNotes||'').trim();
+  const plot=[
+    cleanBg?`【用户补充人物与背景资料（涉及称呼/前情请优先核对）】\n${cleanBg}`:'',
+    indexed.overview?`【全片人物关系、故事主线与爆点总览】\n${indexed.overview}`:'',
+    chapterPlot?`【各时段实景画面与对白记录】\n${chapterPlot}`:'',
+  ].filter(Boolean).join('\n\n');
   const subtitles=formatMultiDialogueIndex(list,analysis,analysesByPath);
   const dramaName=list.map(s=>path.parse(s.name).name).join(' / ');
   const prompt=applyTemplatePlaceholders(userPrompt,{plot,subtitles,dramaName,wordCount});
-  const startAt=Date.now();
-  let sawDelta=false,lastEmit=0;
+  let attemptStart=Date.now();
+  let sawDelta=false,lastEmit=0,retryTag='';
   const waitTimer=setInterval(()=>{
     if(sawDelta)return;
-    const sec=Math.max(1,Math.floor((Date.now()-startAt)/1000));
-    onProgress?.({progress:Math.min(0.82,0.75+sec*0.002),label:`正在由 ${finalConfig.model} 思考撰写（已等待 ${sec}s）`});
+    const sec=Math.max(1,Math.floor((Date.now()-attemptStart)/1000));
+    onProgress?.({
+      progress:Math.min(0.835,0.75+(1-Math.exp(-sec/60))*0.085),
+      label:`正在由 ${finalConfig.model} 思考撰写${retryTag}（已等待 ${sec}s）`,
+    });
   },2000);
   waitTimer.unref?.();
   let finalText;
@@ -343,13 +330,18 @@ async function generateWithOpenAiFrames({source,sources,analysis,analysesByPath,
           onProgress?.({progress:0.78+0.06*(1-Math.exp(-reasoningChars/2500)),label:`${finalConfig.model} 正在构思文案（已推理 ${reasoningChars} 字）`});
         }
       },
-      onRetry:({attempt})=>onProgress?.({progress:0.75,label:`${finalConfig.model} 响应波动，正在第 ${attempt+1} 次重试…`}),
+      onRetry:({attempt,fallbackNonStream})=>{
+        sawDelta=false;
+        attemptStart=Date.now();
+        retryTag=fallbackNonStream?' · 已切常规重试':` · 第${attempt+1}次重试`;
+        onProgress?.({progress:0.75,label:`${finalConfig.model} 响应较慢或波动，正在第 ${attempt+1} 次重试…`});
+      },
     });
   }finally{
     clearInterval(waitTimer);
   }
   onProgress?.({progress:1,label:'文案创作完成'});
-  return {text:stripFences(finalText),mode:'openai-frames'};
+  return {text:stripFences(finalText),mode:'openai-frames',sourceIndex:indexed};
 }
 
 async function generateScript(options){
@@ -369,12 +361,89 @@ async function resolveFingerprint(source){
   catch{return `${source.path}:${source.size||0}:${source.mtimeMs||0}`;}
 }
 
-async function indexSource({source,analysis,config,cacheDir,ffmpeg,force=false,signal,onProgress,chatImpl=automation.chat,workerImpl=automation.worker,fetchImpl=fetch}){
+async function buildVisualSheet(source,times,cacheDir,{signal,workerImpl=automation.worker}){
+  const frames=times.map(t=>({time:t,label:formatClock(t)}));
+  const directKey=crypto.createHash('sha1').update(JSON.stringify([INDEX_VERSION,source.path,source.size||0,source.mtimeMs||0,times.map(t=>Number(t.toFixed(3)))])).digest('hex');
+  const directPath=path.join(cacheDir,`writer-sheet-v3-${directKey}.jpg`);
+  if(engine.poster===defaultPoster&&frames.length>=2&&source.path){
+    let exists=false;
+    try{await fs.access(directPath);exists=true;}catch{}
+    if(!exists){
+      try{
+        await workerImpl({action:'sheet',videoPath:source.path,frames,output:directPath},{signal});
+        exists=true;
+      }catch(err){
+        if(signal?.aborted||err?.message==='已取消任务')throw err;
+      }
+    }
+    if(exists){
+      return {type:'image_url',image_url:{url:'data:image/jpeg;base64,'+(await fs.readFile(directPath)).toString('base64')}};
+    }
+  }
+  const posterFrames=[];
+  for(const t of times){
+    const img=await engine.poster(source,t,cacheDir,signal,480);
+    posterFrames.push({path:img,label:formatClock(t)});
+  }
+  const sheetPath=path.join(cacheDir,`writer-sheet-${crypto.createHash('sha1').update(JSON.stringify(posterFrames)).digest('hex')}.jpg`);
+  try{await fs.access(sheetPath);}catch{await workerImpl({action:'sheet',frames:posterFrames,output:sheetPath},{signal});}
+  return {type:'image_url',image_url:{url:'data:image/jpeg;base64,'+(await fs.readFile(sheetPath)).toString('base64')}};
+}
+
+async function buildStoryOverview({sources,chaptersText,subtitles,backgroundNotes='',config,cacheDir,cacheKey,force=false,signal,onProgress,chatImpl=automation.chat}){
+  const cleanBg=String(backgroundNotes||'').trim();
+  const ovKey=crypto.createHash('sha1').update(JSON.stringify([INDEX_VERSION,'overview',cacheKey,cleanBg,config.baseUrl,config.model])).digest('hex');
+  const ovFile=path.join(cacheDir,`writer-overview-${ovKey}.json`);
+  if(!force){
+    try{
+      const saved=JSON.parse(await fs.readFile(ovFile,'utf8'));
+      if(saved&&typeof saved.overview==='string'&&saved.overview.trim()){
+        return {overview:saved.overview.trim(),fromCache:true};
+      }
+    }catch{}
+  }
+  onProgress?.({progress:0.92,label:'正在梳理全片人物关系、故事线与爆点总览…'});
+  const list=Array.isArray(sources)?sources:[];
+  const dramaName=list.map(s=>path.parse(s.name).name).join('、')||'原片';
+  const prompt=[
+    `你是影视剧情索引整理助手。请通读以下《${dramaName}》全部时段的实景画面记录与对白时间索引${cleanBg?'（以及用户补充的人物背景资料）':''}，提炼一份准确、结构化的【全局人物关系、故事线与爆点总览】（不超过 1800 字）。`,
+    `【硬性事实要求 — 严禁脑补未出现的地点或剧情】
+1. 只能依据下方材料里实际写明的画面实景线索和对白总结，绝不凭猜测改写地点（例如材料显示在牢房/监狱铁窗内审讯，严禁写成医院、宿舍或会议室）。
+2. 若对白与画面线索冲突，优先检查该时间段实景线索，分清“人物口中提到的地方”与“人物此刻真正身处的地点”。`,
+    cleanBg?`【用户补充人物与背景资料】\n${cleanBg}`:'',
+    `请严格按以下四栏输出：
+一、【人物角色与关系表】
+列出主要出场人物姓名/称呼、身份阵营、在片中的处境及相互关系。
+
+二、【核心故事主线与因果链】
+按时间顺序列出主线推进（核心人物想要什么 → 遭遇阻碍/对峙 → 做出什么选择 → 带来什么结果与反转）。
+
+三、【真实场景切换清单（带时间段）】
+按 [分:秒 - 分:秒] 列出关键场景转换及准确场所属性（如牢房审讯、办公室、战场等）。
+
+四、【高能爆点与原画钩子候选（带 [分:秒]）】
+挑选 5–8 处反常冲突、信息揭示、重大表态或适合做开头 2 秒黄金钩子/分集悬念断点的节点，标注具体时间点、画面动作及最有力的一句真实对白。`,
+    `【全片各时段实景记录】\n${chaptersText.slice(0,26000)}`,
+    subtitles?`【原片对白时间索引】\n${subtitles.slice(0,22000)}`:'',
+  ].filter(Boolean).join('\n\n');
+  const raw=await chatImpl(config,[{role:'user',content:prompt}],{signal,maxTokens:3600,temperature:0.2});
+  const overview=stripFences(raw);
+  if(overview){
+    const tmp=ovFile+'.tmp';
+    await fs.writeFile(tmp,JSON.stringify({version:INDEX_VERSION,overview}),'utf8');
+    await fs.rename(tmp,ovFile);
+  }
+  return {overview,fromCache:false};
+}
+
+async function indexSource({source,analysis,backgroundNotes='',config,cacheDir,ffmpeg,force=false,signal,onProgress,chatImpl=automation.chat,workerImpl=automation.worker,fetchImpl=fetch}){
   if(!source?.path)throw new Error('请先上传或导入原片。');
   if(!config?.baseUrl||!config?.model)throw new Error('请先在「模型配置」填写服务地址和模型名称。');
   await fs.mkdir(cacheDir,{recursive:true});
+  const cleanBg=String(backgroundNotes||'').trim();
   const fp=await resolveFingerprint(source);
-  const cacheKey=crypto.createHash('sha1').update(JSON.stringify([INDEX_VERSION,fp,config.baseUrl,config.model])).digest('hex');
+  const bgHash=cleanBg?crypto.createHash('sha1').update(cleanBg).digest('hex').slice(0,12):'';
+  const cacheKey=crypto.createHash('sha1').update(JSON.stringify([INDEX_VERSION,fp,config.baseUrl,config.model,bgHash])).digest('hex');
   const indexFile=path.join(cacheDir,`writer-source-index-${cacheKey}.json`);
   if(!force){
     try{
@@ -392,9 +461,11 @@ async function indexSource({source,analysis,config,cacheDir,ffmpeg,force=false,s
     let uploaded=null;
     try{
       uploaded=await uploadGoogleVideo(liteFile,config.apiKey,{fetchImpl,signal,onProgress});
-      onProgress?.({progress:0.7,label:`正在由 ${config.model} 梳理全片分场剧情索引`});
+      onProgress?.({progress:0.7,label:`正在由 ${config.model} 梳理全片人物、场景与爆点索引`});
       const subtitles=formatDialogueIndex(analysis,32000);
-      const prompt=`请完整观看这部原片（片名：${path.parse(source.name).name}，总时长：${formatClock(source.duration)}），按时间顺序列出全片详细分场剧情索引。每场请写清：时间区间（如 [02:10 - 05:40]）、地点、出场人物、关键动作、核心道具、人物关系或情绪转折，尽量忠实客观，不漏掉重要细节与无台词动作。\n${subtitles?`参考对白时间轴：\n${subtitles}`:''}`;
+      const prompt=`请完整观看这部原片（片名：${path.parse(source.name).name}，总时长：${formatClock(source.duration)}），整理精准全片索引：
+1. 先输出【人物角色与关系表】、【核心故事主线与因果链】与【高能爆点/原画钩子清单】；
+2. 再按时间顺序列出全片详细分场索引：每场必须核实真实画面场景地点（例如牢房铁窗审讯 vs 医院病床等，严禁将对白提到的地点当成当前画面所在地点）、出场人物、关键动作、核心道具、无台词动作与重要原话。\n${cleanBg?`补充人物与背景资料：\n${cleanBg}\n`:''}${subtitles?`参考对白时间轴：\n${subtitles}`:''}`;
       const res=await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.model)}:generateContent`,{
         method:'POST',
         headers:{'Content-Type':'application/json','X-goog-api-key':config.apiKey},
@@ -425,7 +496,7 @@ async function indexSource({source,analysis,config,cacheDir,ffmpeg,force=false,s
       }
     }
   }else{
-    const totalSamples=Math.min(84,Math.max(12,Math.ceil(source.duration/32)));
+    const totalSamples=Math.min(144,Math.max(12,Math.ceil(source.duration/18)));
     const batchSize=12;
     const batches=Math.ceil(totalSamples/batchSize);
     const segs=analysis?.segments||[];
@@ -439,33 +510,40 @@ async function indexSource({source,analysis,config,cacheDir,ffmpeg,force=false,s
           const saved=JSON.parse(await fs.readFile(chapterFile,'utf8'));
           if(saved&&typeof saved.summary==='string'&&saved.summary.trim()){
             done++;
-            onProgress?.({progress:0.08+0.88*(done/batches),label:`正在建立原片剧情索引（第 ${done} / ${batches} 章）`});
+            onProgress?.({progress:0.08+0.82*(done/batches),label:`正在建立原片剧情索引（第 ${done} / ${batches} 章）`});
             return saved;
           }
         }catch{}
       }
       const startIdx=b*batchSize;
       const endIdx=Math.min(totalSamples,startIdx+batchSize);
-      const frames=[];
+      const times=[];
       let firstTime=source.duration,lastTime=0;
       for(let i=startIdx;i<endIdx;i++){
         const t=Math.min(Math.max(0.5,source.duration-0.5),(i+0.5)*source.duration/totalSamples);
         firstTime=Math.min(firstTime,t);lastTime=Math.max(lastTime,t);
-        const img=await engine.poster(source,t,cacheDir,taskSignal,480);
-        frames.push({path:img,label:formatClock(t)});
+        times.push(t);
       }
-      const sheetPath=path.join(cacheDir,`writer-sheet-${crypto.createHash('sha1').update(JSON.stringify(frames)).digest('hex')}.jpg`);
-      try{await fs.access(sheetPath);}catch{await workerImpl({action:'sheet',frames,output:sheetPath},{signal:taskSignal});}
-      const imageUrl={type:'image_url',image_url:{url:'data:image/jpeg;base64,'+(await fs.readFile(sheetPath)).toString('base64')}};
+      const imageUrl=await buildVisualSheet(source,times,cacheDir,{signal:taskSignal,workerImpl});
       const chapterDialogue=segs.filter(s=>s.end>=firstTime-10&&s.start<=lastTime+10)
-        .map(s=>`[${formatClock(s.start)}] ${s.text}`).join('\n').slice(0,4500);
+        .map(s=>`[${formatClock(s.start)}] ${s.text}`).join('\n').slice(0,6000);
+      const visionPrompt=[
+        `这是原片第 ${b+1}/${batches} 部分（${formatClock(firstTime)} - ${formatClock(lastTime)}）的按时间顺序抽帧拼图（共 ${times.length} 帧）。`,
+        cleanBg?`【已知人物/背景参考（帮助准确人名对应，场景地点仍须以画面实景为准）】\n${cleanBg.slice(0,2000)}`:'',
+        `请客观、精确记录这一时段的音画事实（不超过 650 字），严格按以下四项写出，严禁猜错地点或把对白提到的地点脑补成画面地点：
+1. 场景地点（必须交代画面实景依据：如监狱牢房的铁窗栅栏/囚室床铺、审讯室桌椅、办公室、客厅、医院病床输液架与白大褂等；若牢房内有人生病、受伤或聊病情，只要画面是牢房/监狱而非病房，严禁写成“医院”；看不清具体场所时写“某室内/某户外”）；
+2. 出场人物（结合参考对白与画面服饰，写明在场人物姓名/身份与处境，如提审者与被关押犯人）；
+3. 关键动作与道具（谁在做何动作、所持物品、重要无台词过程）；
+4. 核心冲突与对白节点（标注 [分:秒] 及核心台词/转折，不可编造）。`,
+        `参考对白：\n${chapterDialogue||'(无对白信息)'}`,
+      ].filter(Boolean).join('\n');
       const summary=await chatImpl(config,[{
         role:'user',
         content:[
-          {type:'text',text:`这是原片第 ${b+1}/${batches} 部分（${formatClock(firstTime)} - ${formatClock(lastTime)}）的按时间顺序抽帧拼图。请客观、详尽记录画面中的人物、场景地点、主要动作、关键道具、情绪冲突与事件推进（不超过 500 字），仅记录真实可见事实与对白对应关系，不要编造。\n参考对白：\n${chapterDialogue||'(无对白信息)'}`},
+          {type:'text',text:visionPrompt},
           imageUrl,
         ],
-      }],{signal:taskSignal,maxTokens:1600,temperature:0.2});
+      }],{signal:taskSignal,maxTokens:1800,temperature:0.15});
       const entry={
         start:Number(firstTime.toFixed(1)),
         end:Number(lastTime.toFixed(1)),
@@ -476,9 +554,29 @@ async function indexSource({source,analysis,config,cacheDir,ffmpeg,force=false,s
       await fs.writeFile(tmpChapter,JSON.stringify(entry),'utf8');
       await fs.rename(tmpChapter,chapterFile);
       done++;
-      onProgress?.({progress:0.08+0.88*(done/batches),label:`正在建立原片剧情索引（第 ${done} / ${batches} 章）`});
+      onProgress?.({progress:0.08+0.82*(done/batches),label:`正在建立原片剧情索引（第 ${done} / ${batches} 章）`});
       return entry;
     },{signal,state:{limit:3},maxWorkers:3});
+
+    let overview='';
+    if(chapters.length>1||Boolean(cleanBg)){
+      const chText=chapters.map((c,i)=>`【第 ${i+1} 部分 ${c.label}】\n${c.summary}`).join('\n\n');
+      const subs=formatDialogueIndex(analysis,22000);
+      const ov=await buildStoryOverview({
+        sources:[source],
+        chaptersText:chText,
+        subtitles:subs,
+        backgroundNotes:cleanBg,
+        config,
+        cacheDir,
+        cacheKey,
+        force,
+        signal,
+        onProgress,
+        chatImpl,
+      });
+      overview=ov.overview;
+    }
 
     result={
       version:INDEX_VERSION,
@@ -486,6 +584,7 @@ async function indexSource({source,analysis,config,cacheDir,ffmpeg,force=false,s
       mode:'openai-frames',
       model:config.model,
       createdAt:Date.now(),
+      ...(overview?{overview}:{}),
       chapters,
     };
   }
@@ -497,16 +596,19 @@ async function indexSource({source,analysis,config,cacheDir,ffmpeg,force=false,s
   return result;
 }
 
-async function indexSources({source,sources,analysis,analysesByPath,config,cacheDir,ffmpeg,force=false,signal,onProgress,chatImpl=automation.chat,workerImpl=automation.worker,fetchImpl=fetch}){
+async function indexSources({source,sources,analysis,analysesByPath,backgroundNotes='',config,cacheDir,ffmpeg,force=false,signal,onProgress,chatImpl=automation.chat,workerImpl=automation.worker,fetchImpl=fetch}){
   const list=Array.isArray(sources)&&sources.length?sources:(source?.path?[source]:[]);
   if(!list.length)throw new Error('请先上传或导入原片。');
+  const cleanBg=String(backgroundNotes||'').trim();
   const results=[];
+  const span=list.length>1?0.88:1;
   for(const [vi,src] of list.entries()){
     signal?.throwIfAborted();
     const srcAnalysis=findAnalysisForSource(src,list.length===1?analysis:null,analysesByPath);
     const single=await indexSource({
       source:src,
       analysis:srcAnalysis,
+      backgroundNotes:cleanBg,
       config,
       cacheDir,
       ffmpeg,
@@ -514,7 +616,7 @@ async function indexSources({source,sources,analysis,analysesByPath,config,cache
       signal,
       onProgress:ev=>onProgress?.({
         ...ev,
-        progress:(vi+Math.min(1,ev.progress||0))/list.length,
+        progress:((vi+Math.min(1,ev.progress||0))/list.length)*span,
         label:list.length>1?`[${vi+1}/${list.length} ${src.name}] ${ev.label}`:ev.label,
       }),
       chatImpl,
@@ -526,27 +628,51 @@ async function indexSources({source,sources,analysis,analysesByPath,config,cache
   const combinedFp=results.length===1
     ?results[0].index.fingerprint
     :crypto.createHash('sha1').update(JSON.stringify(results.map(r=>[r.src.path,r.index.fingerprint]))).digest('hex');
+  const combinedChapters=results.flatMap((r,vi)=>r.index.chapters.map(c=>({
+    ...c,
+    sourceIndex:vi,
+    sourcePath:r.src.path,
+    sourceName:r.src.name,
+  })));
+  let overview=results.length===1?(results[0].index.overview||''):'';
+  let overviewCached=results.length===1?Boolean(results[0].index.fromCache):true;
+  if(results.length>1){
+    const chText=results.map((r,vi)=>`=== 视频 ${vi+1}《${path.parse(r.src.name).name}》 ===\n`+r.index.chapters.map((c,i)=>`【第 ${i+1} 部分 ${c.label}】\n${c.summary}`).join('\n\n')).join('\n\n');
+    const subs=formatMultiDialogueIndex(list,analysis,analysesByPath,24000);
+    const multiOv=await buildStoryOverview({
+      sources:list,
+      chaptersText:chText,
+      subtitles:subs,
+      backgroundNotes:cleanBg,
+      config,
+      cacheDir,
+      cacheKey:combinedFp,
+      force,
+      signal,
+      onProgress:ev=>onProgress?.({...ev,progress:0.9+(ev.progress||0)*0.09}),
+      chatImpl,
+    });
+    overview=multiOv.overview;
+    overviewCached=multiOv.fromCache;
+  }
   return {
     version:INDEX_VERSION,
     fingerprint:combinedFp,
     mode:results[0].index.mode,
     model:config.model,
     createdAt:Date.now(),
-    fromCache:results.every(r=>r.index.fromCache===true),
+    fromCache:results.every(r=>r.index.fromCache===true)&&overviewCached,
+    ...(overview?{overview}:{}),
     sources:results.map(r=>({
       path:r.src.path,
       name:r.src.name,
       duration:r.src.duration,
       fingerprint:r.index.fingerprint,
       mode:r.index.mode,
+      ...(r.index.overview?{overview:r.index.overview}:{}),
       chapters:r.index.chapters,
     })),
-    chapters:results.flatMap((r,vi)=>r.index.chapters.map(c=>({
-      ...c,
-      sourceIndex:vi,
-      sourcePath:r.src.path,
-      sourceName:r.src.name,
-    }))),
+    chapters:combinedChapters,
   };
 }
 
@@ -568,7 +694,7 @@ function formatChapterIndexText({sourceIndex,sources}){
     .join('\n\n');
 }
 
-function buildChatSystemPrompt({source,sources,analysis,analysesByPath,sourceIndex,userPrompt='',wordCount='',latestUserMessage=''}){
+function buildChatSystemPrompt({source,sources,analysis,analysesByPath,sourceIndex,backgroundNotes='',userPrompt='',wordCount='',latestUserMessage=''}){
   const list=Array.isArray(sources)&&sources.length?sources:(source?.path?[source]:[]);
   const dramaName=list.length>1
     ?list.map(s=>path.parse(s.name).name).join('、')
@@ -577,15 +703,19 @@ function buildChatSystemPrompt({source,sources,analysis,analysesByPath,sourceInd
     ?`共 ${list.length} 个视频（合计 ${formatClock(list.reduce((n,s)=>n+(Number(s.duration)||0),0))}：${list.map((s,i)=>`视频${i+1}《${path.parse(s.name).name}》${formatClock(s.duration)}`).join('、')}）`
     :(source?.duration?formatClock(source.duration):'未知');
   const chapterText=formatChapterIndexText({sourceIndex,sources:list});
+  const overviewText=String(sourceIndex?.overview||'').trim();
+  const cleanBg=String(backgroundNotes||'').trim();
   const dialogueText=formatMultiDialogueIndex(list,analysis,analysesByPath,36000);
   const cleanPrompt=String(userPrompt||'').trim();
   const cleanCount=String(wordCount||'').trim();
   if(!cleanPrompt&&!cleanCount){
     return [
-      `以下仅提供当前视频《${dramaName}》（${list.length>1?durationLabel:`时长 ${durationLabel}`}）的画面与对白索引作为参考资料；你的任务目标、角色定位、风格和输出格式完全以用户在对话中的输入为准，无任何前置限制：`,
-      `【原片画面与剧情索引】\n${chapterText||'(暂无画面分段索引)'}`,
+      `以下提供当前视频《${dramaName}》（${list.length>1?durationLabel:`时长 ${durationLabel}`}）的全片人物关系/故事线/爆点总览、实景分段索引与对白索引作为参考资料；你的任务目标、角色定位、风格和输出格式完全以用户在对话中的输入为准，无任何前置限制（涉及场景地点、人物行动与台词必须严守索引实景线索，不可脑补未出现的地点）：`,
+      cleanBg?`【用户补充人物与背景参考】\n${cleanBg}`:'',
+      overviewText?`【全局人物关系、故事主线与爆点总览】\n${overviewText}`:'',
+      `【原片画面与实景分段索引】\n${chapterText||'(暂无画面分段索引)'}`,
       `【原片对白时间索引】\n${dialogueText||'(暂无对白索引)'}`,
-    ].join('\n\n');
+    ].filter(Boolean).join('\n\n');
   }
   const effectiveCount=resolveEffectiveWordCount({userPrompt:cleanPrompt,wordCount:cleanCount,latestUserMessage});
 
@@ -594,7 +724,7 @@ function buildChatSystemPrompt({source,sources,analysis,analysesByPath,sourceInd
     `【核心原则 — 你的任务与输出格式必须以用户当轮对话指令为最高优先】
 1. 严格按用户在对话框里要求的目标、步骤和输出格式回复。用户要求做什么（如指出/纠正错别字、对比修正、保留原文结构净化、列大纲、局部微调）就做什么，绝对不要擅自把校对/净化/修改任务变成“重写一篇全新解说文案”。
 2. 若原文案包含当前索引片段中未出现的前情或跨集衔接剧情（例如上一集结尾交代），请尊重并保留原文案的剧情脉络（如有需要仅简短标注“本段未在当前原片索引中出现”），切勿擅自删改或强行用当前集画面重写替代；对于当前原片内的人物姓名、错别字、原片真实台词和动作细节，则对照下方索引逐一校对纠正。
-3. 涉及当前原片《${dramaName}》内的画面与台词时必须忠实依据下方真实索引，不凭空编造本片中不存在的情节。
+3. 涉及当前原片《${dramaName}》内的场景地点、人物关系、动作与台词时，必须忠实依据下方“全局总览”与“实景画面线索”，严禁把台词提到的地点当成当前画面所在地点，不凭空编造本片中不存在的场景或情节。
 4. 仅当用户明确要求你直接写出「用于配音的解说文案完整正文」且未另外指定输出格式时，才按以下固定排版格式输出：\n${FORMAT_CONTRACT}`,
   ];
 
@@ -603,7 +733,7 @@ function buildChatSystemPrompt({source,sources,analysis,analysesByPath,sourceInd
       .split('${drama_name}').join(dramaName)
       .split('${narration_word_count}').join(effectiveCount?`${effectiveCount.label} 字`:(cleanCount?`${cleanCount} 字`:'按用户要求控制'))
       .split('${subtitle_content}').join('(见下方原片真实对白时间索引)')
-      .split('${plot_analysis}').join('(见下方分时段原片剧情索引)');
+      .split('${plot_analysis}').join('(见下方全局总览与分时段原片剧情索引)');
     sections.push(`【用户账号专属写作规范（默认长期生效，对话中如用户有新要求以用户最新指令为准）】\n${replaced}`);
   }
   if(effectiveCount){
@@ -614,12 +744,14 @@ function buildChatSystemPrompt({source,sources,analysis,analysesByPath,sourceInd
 1. 当用户明确要求按此篇幅输出正式解说文案正文时，**纯解说旁白正文（不含“原画：”和角色台词）应尽量写够 ${effectiveCount.min}～${effectiveCount.max} 字**（目标约 ${effectiveCount.label} 字）。
 2. 写足字数不能注水或凑空话，需结合前因铺垫、人物动作神态、对白承接与旁白拆解展开。`);
   }
+  if(cleanBg)sections.push(`【用户补充人物与背景参考】\n${cleanBg}`);
+  if(overviewText)sections.push(`【全局人物关系、故事主线与爆点总览】\n${overviewText}`);
   sections.push(`【已索引原片资料 — 分时段画面与剧情脉络】\n${chapterText||'(暂无画面分段索引)'}`);
   sections.push(`【已索引原片资料 — 原片真实对白时间索引（挑选“原画：”台词请尽量一字不差使用原话）】\n${dialogueText||'(暂无对白索引)'}`);
   return sections.join('\n\n');
 }
 
-async function chatWithIndex({source,sources,analysis,analysesByPath,sourceIndex,config,userPrompt='',wordCount='',messages=[],signal,onProgress,chatImpl=automation.chat}){
+async function chatWithIndex({source,sources,analysis,analysesByPath,sourceIndex,backgroundNotes='',config,userPrompt='',wordCount='',messages=[],signal,onProgress,chatImpl=automation.chat}){
   const list=Array.isArray(sources)&&sources.length?sources:(source?.path?[source]:[]);
   if(!list.length)throw new Error('请先上传或导入原片。');
   const hasDialogue=Boolean(analysis?.segments?.length)||(Array.isArray(analysesByPath)?analysesByPath.some(a=>a?.segments?.length):Object.values(analysesByPath||{}).some(a=>a?.segments?.length));
@@ -640,17 +772,21 @@ async function chatWithIndex({source,sources,analysis,analysesByPath,sourceIndex
     analysis,
     analysesByPath,
     sourceIndex,
+    backgroundNotes,
     userPrompt,
     wordCount,
     latestUserMessage:history.at(-1).content,
   });
-  const startAt=Date.now();
-  let sawDelta=false,lastEmit=0,finishMeta=null;
+  let attemptStart=Date.now();
+  let sawDelta=false,lastEmit=0,finishMeta=null,retryTag='';
   onProgress?.({progress:0.04,label:`已发送原片索引，等待 ${config.model} 响应…`});
   const waitTimer=setInterval(()=>{
     if(sawDelta)return;
-    const sec=Math.max(1,Math.floor((Date.now()-startAt)/1000));
-    onProgress?.({progress:Math.min(0.14,0.04+sec*0.0025),label:`等待 ${config.model} 首字响应（已等待 ${sec}s）…`});
+    const sec=Math.max(1,Math.floor((Date.now()-attemptStart)/1000));
+    onProgress?.({
+      progress:Math.min(0.145,0.04+(1-Math.exp(-sec/45))*0.105),
+      label:`等待 ${config.model} 首字响应${retryTag}（已等待 ${sec}s）…`,
+    });
   },2000);
   waitTimer.unref?.();
   let reply;
@@ -672,7 +808,12 @@ async function chatWithIndex({source,sources,analysis,analysesByPath,sourceIndex
         }
       },
       onFinish:meta=>{finishMeta=meta;},
-      onRetry:({attempt})=>onProgress?.({progress:0.03,label:`${config.model} 响应较慢或波动，正在第 ${attempt+1} 次重试…`}),
+      onRetry:({attempt,fallbackNonStream})=>{
+        sawDelta=false;
+        attemptStart=Date.now();
+        retryTag=fallbackNonStream?' · 已切常规重试':` · 第${attempt+1}次重试`;
+        onProgress?.({progress:0.03,label:`${config.model} 响应较慢或波动，正在第 ${attempt+1} 次重试…`});
+      },
     });
   }finally{
     clearInterval(waitTimer);

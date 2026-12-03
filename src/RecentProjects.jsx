@@ -50,6 +50,7 @@ export default function RecentProjects({api,currentPath,currentId='',tasks={},on
             <span className="recent-title">
               <strong>{item.name}</strong>
               {isCurrent&&<small>当前项目</small>}
+              {item.exportAvailable&&<small className="done" title={item.exportPath}>已导出成片</small>}
               {task?.running&&<small className="running">进行中 {Math.round((task.progress||0)*100)}%</small>}
               {task&&!task.running&&task.error&&<small className="missing">任务中断</small>}
               {task&&!task.running&&!task.error&&task.completedAt&&!isCurrent&&<small className="done">✓ 已完成</small>}

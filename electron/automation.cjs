@@ -6,7 +6,7 @@ const {spawn,spawnSync}=require('node:child_process');
 const engine=require('./engine.cjs');
 const narration=require('./narration.cjs');
 const {clipSource,resolveVirtualTime,sourceBoundEnd}=require('./multi-source.cjs');
-const normalize=s=>String(s||'').normalize('NFKC').replace(/[^\p{L}\p{N}]/gu,'').toLowerCase();
+const {normalize}=narration;
 const fsSync=require('node:fs');
 function bundledWorker(){
   const exe=process.platform==='win32'?'media_worker.exe':'media_worker';
@@ -242,7 +242,7 @@ function rank(query,segments,duration,wanted=6,windowSize=3,separation=8){
   return chosen;
 }
 function scriptParagraphs(text){
-  return String(text||'').split(/\n+/).map(s=>s.trim()).filter(s=>s&&!/^【原画】|^【原声】/.test(s)&&!/^.{1,12}[：:][“「]/.test(s));
+  return narration.paragraphs(text);
 }
 function alignScriptText(groups,paragraphs){
   const original=paragraphs.join('\n'),positions=[],letters=[];
@@ -297,10 +297,20 @@ function legacyAlignNarration(voice,script){
   return rows.filter(s=>s.voiceEnd>s.voiceStart);
 }
 const alignNarration=narration.alignNarration;
-function matchProject(project){
+async function loadVoiceEnvelope(project){
+  const voicePath=project?.voice?.path||project?.analysis?.voice?.path;
+  if(!voicePath)return null;
+  const wav=narration.readWavEnvelope(voicePath);
+  if(wav)return wav;
+  let ffmpegPath='';
+  try{ffmpegPath=engine.findTool('ffmpeg');}catch{return null;}
+  return narration.decodeEnvelopeWithFfmpeg(voicePath,ffmpegPath);
+}
+function matchProject(project,envelope=null){
   if(!project.analysis?.source?.segments?.length)throw new Error('请先识别原片对白。');
   if(!project.analysis?.voice?.segments?.length)throw new Error('请先识别配音，才能按配音时长匹配画面。');
-  const rows=alignNarration(project.analysis.voice,project.script);
+  const voiceEnvelope=envelope?.rms?.length?envelope:(narration.readWavEnvelope(project.voice?.path)||narration.readWavEnvelope(project.analysis.voice.path));
+  const rows=alignNarration(project.analysis.voice,project.script,voiceEnvelope);
   if(rows.length>500)throw new Error('配音段落超过 500 段，请缩短配音后再匹配。');
   const segments=project.analysis.source.segments;
   const windows=segments.map((segment,i)=>{
@@ -327,7 +337,22 @@ function connectTransitions(project,rows){
   for(let i=0;i<rows.length;i++){
     const row=rows[i];if(!row.weak)continue;
     const length=row.voiceEnd-row.voiceStart,previous=rows[i-1],next=rows.slice(i+1).find(r=>!r.weak);
-    let target=previous?previous.candidates[previous.selected].start+previous.voiceEnd-previous.voiceStart:next?next.candidates[next.selected].start-length:row.candidates[row.selected].start;
+    const sameParagraphPrev=Boolean(previous&&!previous.weak&&(!row.scriptText||!previous.scriptText||previous.scriptText===row.scriptText));
+    const nextIndex=rows.findIndex((r,idx)=>idx>i&&!r.weak);
+    const nextSameParagraph=Boolean(next&&row.scriptText&&next.scriptText===row.scriptText&&(!previous||previous.scriptText!==row.scriptText||previous.weak));
+    let target;
+    if(nextSameParagraph&&nextIndex>i){
+      const spanBeforeNext=rows.slice(i,nextIndex).reduce((sum,r)=>sum+(r.voiceEnd-r.voiceStart),0);
+      target=next.candidates[next.selected].start-spanBeforeNext;
+    }else if(sameParagraphPrev){
+      target=previous.candidates[previous.selected].start+previous.voiceEnd-previous.voiceStart;
+    }else if(previous){
+      target=previous.candidates[previous.selected].start+previous.voiceEnd-previous.voiceStart;
+    }else if(next){
+      target=next.candidates[next.selected].start-length;
+    }else{
+      target=row.candidates[row.selected].start;
+    }
     target=Math.max(0,Math.min(project.source.duration-Math.min(length,project.source.duration),target));
     let nearest=-1,distance=45;
     row.candidates.forEach((candidate,index)=>{const d=Math.abs(candidate.start-target);if(d<distance){nearest=index;distance=d;}});
@@ -343,7 +368,8 @@ function connectTransitions(project,rows){
 }
 
 async function autoTimeline(project,{review,locate,recover,arrange,signal,onProgress=()=>{}}={}){
-  const rows=matchProject(project);
+  const voiceEnvelope=await loadVoiceEnvelope(project);
+  const rows=matchProject(project,voiceEnvelope);
   const sceneIndex=require('./scene-index.cjs');
   rows.forEach((row,i)=>{
     row.previousText=rows[i-1]?.text||'';row.nextText=rows[i+1]?.text||'';
@@ -538,7 +564,7 @@ async function readChatStream(response,onDelta,onChunk){
     if(!trimmed.startsWith('data:'))return;
     const payload=trimmed.slice(5).trim();
     if(!payload)return;
-    if(payload==='[DONE]'){sawDone=true;return;}
+    if(payload==='[DONE]'){sawDone=true;onChunk?.();return;}
     let chunk;try{chunk=JSON.parse(payload);}catch{return;}
     const chunkError=apiErrorFromPayload(chunk);
     if(chunkError)throw chunkError;
@@ -550,12 +576,14 @@ async function readChatStream(response,onDelta,onChunk){
     const reasoningDelta=typeof delta?.reasoning_content==='string'?delta.reasoning_content:(typeof delta?.reasoning==='string'?delta.reasoning:(typeof delta?.thinking==='string'?delta.thinking:''));
     if(reasoningDelta)reasoningChars+=reasoningDelta.length;
     if(contentDelta)text+=contentDelta;
-    if(contentDelta||reasoningDelta)onDelta?.({contentDelta,reasoningDelta,totalChars:text.length,reasoningChars});
+    if(contentDelta||reasoningDelta){
+      onChunk?.();
+      onDelta?.({contentDelta,reasoningDelta,totalChars:text.length,reasoningChars});
+    }
   };
   while(true){
     const {done,value}=await reader.read();
     if(done)break;
-    onChunk?.();
     const piece=decoder.decode(value,{stream:true});
     rawText+=piece;
     buffer+=piece;
@@ -582,7 +610,7 @@ async function readChatStream(response,onDelta,onChunk){
   }
   return {text,reasoningChars,finishReason,sawDone};
 }
-async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,temperature=.1,onRateLimit,onRetry,onDelta,onFinish,stream=false,jsonObject=false,reasoningEffort=''}={}){
+async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,temperature=.1,onRateLimit,onRetry,onDelta,onFinish,stream=false,jsonObject=false,reasoningEffort='',firstByteTimeoutMs,streamIdleTimeoutMs}={}){
   if(!config.baseUrl||!config.model)throw new Error('请先填写模型服务地址和模型名称。');
   const retryStatuses=new Set([408,429,500,502,503,504,520,521,522,523,524]);
   const backoffs=[1500,4000,8000];
@@ -592,17 +620,19 @@ async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,tempe
   let useReasoning=Boolean(reasoningEffort)&&!disabled.reasoningEffort;
   let useStream=Boolean(stream);
   let currentMaxTokens=Number(disabled.maxTokensCap&&maxTokens>disabled.maxTokensCap?disabled.maxTokensCap:maxTokens)||4000;
-  let compatRetries=0;
+  let compatRetries=0,timeoutRetries=0;
+  const connectTimeoutMs=Math.max(50,Number(firstByteTimeoutMs)||(useStream?60000:120000));
+  const idleTimeoutMs=Math.max(50,Number(streamIdleTimeoutMs)||60000);
   for(let attempt=0;attempt<4;attempt++){
     signal?.throwIfAborted();
     let idleTimer=null;
     try{
       const timeoutCtrl=new AbortController();
-      const resetIdle=(ms=useStream?120000:180000)=>{
+      const resetIdle=(ms=useStream?connectTimeoutMs:150000)=>{
         if(idleTimer)clearTimeout(idleTimer);
         idleTimer=setTimeout(()=>timeoutCtrl.abort(Object.assign(new Error('模型响应超时'),{name:'TimeoutError'})),ms);
       };
-      resetIdle(useStream?120000:180000);
+      resetIdle(useStream?connectTimeoutMs:150000);
       const abort=signal?AbortSignal.any([signal,timeoutCtrl.signal]):timeoutCtrl.signal;
       const payload={
         model:config.model,messages,temperature,max_tokens:currentMaxTokens,
@@ -639,8 +669,9 @@ async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,tempe
         throw error;}
       const contentType=String(response.headers?.get?.('content-type')||'').toLowerCase();
       if(useStream&&response.body&&typeof response.body.getReader==='function'&&!contentType.includes('application/json')){
-        resetIdle(90000);
-        const streamed=await readChatStream(response,onDelta,()=>resetIdle(90000));
+        resetIdle(idleTimeoutMs);
+        const streamed=await readChatStream(response,onDelta,()=>resetIdle(idleTimeoutMs));
+        if(timeoutCtrl.signal.aborted)throw timeoutCtrl.signal.reason||Object.assign(new Error('模型响应超时'),{name:'TimeoutError'});
         if(!streamed.text)throw Object.assign(new Error('模型流式返回为空，请重试或检查模型名称。'),{retryable:true});
         onFinish?.({finishReason:streamed.finishReason,sawDone:streamed.sawDone,reasoningChars:streamed.reasoningChars,totalChars:streamed.text.length});
         return streamed.text;
@@ -655,9 +686,14 @@ async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,tempe
     }catch(error){
       if(signal?.aborted)throw error;
       const isTimeout=error.name==='TimeoutError'||error.name==='AbortError';
+      if(isTimeout){
+        timeoutRetries++;
+        if(timeoutRetries>=2)throw new Error(`等待模型（${config.model}）响应超时，可能当前模型负载过高或接口卡住，请重试或换一个对话模型。`);
+        if(useStream)useStream=false;
+      }
       const retryable=error.retryable||isTimeout||error.name==='TypeError';
-      if(attempt>=3||!retryable)throw isTimeout?new Error('等待模型响应超时，请重试或切换其他模型。'):error;
-      onRetry?.({attempt:attempt+1,maxAttempts:4,error});
+      if(attempt>=3||!retryable)throw isTimeout?new Error(`等待模型（${config.model}）响应超时，请重试或切换其他模型。`):error;
+      onRetry?.({attempt:attempt+1,maxAttempts:isTimeout?2:4,error,fallbackNonStream:isTimeout&&stream&&!useStream});
       await require('node:timers/promises').setTimeout(error.retryMs||backoffs[attempt]||4000,undefined,{signal});
     }finally{
       if(idleTimer)clearTimeout(idleTimer);
@@ -696,4 +732,4 @@ async function registerDraft(folder,registry){
   if(typeof data.draft_ids==='number')data.draft_ids++;
   const temp=registry+'.yingxu.tmp';await fs.writeFile(temp,JSON.stringify(data));await fs.rename(temp,registry);
 }
-module.exports={ASR_VERSION,python,worker,closeSheetWorker,transcribeWorker,fingerprint,transcribe,cleanTranscript,rank,alignNarration,matchProject,connectTransitions,autoTimeline,locateScenes,recoverCandidates,buildTimeline,endpoint,modelsEndpoint,fetchModels,chat,reviewCandidates,registerDraft};
+module.exports={ASR_VERSION,python,worker,closeSheetWorker,transcribeWorker,fingerprint,transcribe,cleanTranscript,rank,alignNarration,loadVoiceEnvelope,matchProject,connectTransitions,autoTimeline,locateScenes,recoverCandidates,buildTimeline,endpoint,modelsEndpoint,fetchModels,chat,reviewCandidates,registerDraft};

@@ -76,15 +76,16 @@ function App(){
   const [exportMenu,setExportMenu]=useState(false),[draftNameInput,setDraftNameInput]=useState('');
   const history=useRef({undo:[],redo:[]}),[historyTick,setHistoryTick]=useState(0),[replaceClipId,setReplaceClipId]=useState(null);
   const [previewSourcePath,setPreviewSourcePath]=useState('');
-  const player=useRef(null),voicePlayer=useRef(null),stage=useRef(null),projectRef=useRef(project),selectedRef=useRef(selected),modeRef=useRef(mode),toastTimer=useRef(null),audition=useRef(false),pendingVideoRef=useRef(null);
+  const player=useRef(null),voicePlayer=useRef(null),stage=useRef(null),projectRef=useRef(project),selectedRef=useRef(selected),modeRef=useRef(mode),savedPathRef=useRef(savedPath),toastTimer=useRef(null),audition=useRef(false),pendingVideoRef=useRef(null);
   const clips=project?.clips||[],clip=clips.find(c=>c.id===selected),clipIndex=clips.findIndex(c=>c.id===selected);
   const sources=getSources(project);
-  const activeVideoSource=mode==='timeline'?clipSource(project,clip):(sources.find(s=>s.path===previewSourcePath)||project?.source||null);
+  const exportedVideo=project?.lastExport?.available?project.lastExport:null;
+  const activeVideoSource=mode==='export'&&exportedVideo?exportedVideo:(mode==='timeline'?clipSource(project,clip):(sources.find(s=>s.path===previewSourcePath)||project?.source||null));
   const total=clips.reduce((sum,c)=>sum+c.end-c.start,0),offset=clips.slice(0,Math.max(0,clipIndex)).reduce((sum,c)=>sum+c.end-c.start,0);
   const voiceMode=['voice','story'].includes(project?.settings.audio);
   const soundPlan=project?audioPlan(project):[];
   const timelineTime=mode==='timeline'&&playing&&voiceMode?Math.min(total,voiceTime):(clip?Math.min(total,Math.max(offset,offset+sourceTime-clip.start)):0);
-  projectRef.current=project;selectedRef.current=selected;modeRef.current=mode;
+  projectRef.current=project;selectedRef.current=selected;modeRef.current=mode;savedPathRef.current=savedPath;
   const notice=useCallback((text,type='info')=>{clearTimeout(toastTimer.current);setToast({text,type});toastTimer.current=setTimeout(()=>setToast(null),type==='error'?9000:4500);},[]);
   const change=fn=>{const old=projectRef.current,next=typeof fn==='function'?fn(old):fn;if(next===old)return;history.current.undo.push(old);if(history.current.undo.length>40)history.current.undo.shift();history.current.redo=[];projectRef.current=next;setProject(next);setHistoryTick(n=>n+1);setDirty(true);};
   const accept=(p,path=null)=>{setRename(false);history.current={undo:[],redo:[]};setHistoryTick(n=>n+1);player.current?.pause();voicePlayer.current?.pause();setPlaying(false);setIsVoicePlaying(false);projectRef.current=p;setProject(p);setSelected(p.clips[0]?.id||null);setMode('timeline');setDirty(false);setSavedPath(path);setSavedAt(null);setSourceTime(p.clips[0]?.start||0);};
@@ -152,7 +153,7 @@ function App(){
     const res=await api('archiveToRecent',cur,savedPath,agentDraftRef.current);
     return Boolean(res?.archived);
   };
-  const checkDiscard=()=>{if(exportState?.running){notice('请先等待视频导出完成，或取消导出。');return false;}return !dirty||window.confirm('当前修改尚未保存，是否放弃这些修改？');};
+  const checkDiscard=()=>{if(exportState?.running){notice('请先等待视频导出完成，或取消导出。');return false;}return true;};
   const loadDemo=()=>{if(checkDiscard())action('正在读取示例素材',async()=>{await archiveCurrentIfNeeded();agentDraftRef.current='';accept(await api('demo'));});};
   const newProject=()=>{
     if(exportState?.running){notice('请先等待视频导出完成，或取消导出。');return;}
@@ -195,14 +196,24 @@ function App(){
     return action('正在导入素材',async()=>{const p=await api('importFile',kind,projectRef.current,path);if(p){const keep=selectedRef.current;accept(p,savedPath);if(kind!=='source')setSelected(keep);setDirty(true);notice('素材已导入');}});
   };
   const openProject=()=>{if(exportState?.running){notice('请先等待视频导出完成，或取消导出。');return;}action('正在打开项目',async()=>{await archiveCurrentIfNeeded();const result=await api('open');if(result){agentDraftRef.current='';accept(result.project,result.path);setToolJob(result.task||null);setModal(null);notice('项目已打开');}});};
-  const openRecentProject=file=>{if(exportState?.running){notice('请先等待视频导出完成，或取消导出。');return;}action('正在切换项目',async()=>{await archiveCurrentIfNeeded();const result=await api('openRecentProject',file);agentDraftRef.current='';accept(result.project,result.path);setToolJob(result.task||null);setModal(null);notice(result.task?.running?`已切换到「${result.project.name}」（后台任务进行中）`:'项目已打开');});};
+  const openRecentProject=file=>{if(exportState?.running){notice('请先等待视频导出完成，或取消导出。');return;}action('正在切换项目',async()=>{await archiveCurrentIfNeeded();const result=await api('openRecentProject',file);agentDraftRef.current='';accept(result.project,result.path);setToolJob(result.task||null);setModal(null);if(result.project?.lastExport?.available){setMode('export');setSourceTime(0);notice(`项目已打开，已自动加载成片「${result.project.lastExport.name}」`);}else{notice(result.task?.running?`已切换到「${result.project.name}」（后台任务进行中）`:'项目已打开');}});};
   const showRecentProjects=()=>{setExportMenu(false);player.current?.pause();voicePlayer.current?.pause();setModal('recent');};
   const saveProject=(closeAfter=false)=>action('正在保存项目',async()=>{const result=await api('save',projectRef.current,savedPath);if(result){setSavedPath(result.path);setSavedAt(result.savedAt);setDirty(false);notice('项目已保存');if(closeAfter===true)await api('finishClose');}});
   const exportProject=async()=>{
     setExportMenu(false);
     player.current?.pause();voicePlayer.current?.pause();setPlaying(false);setIsVoicePlaying(false);
-    setExportState({progress:0,label:'请选择导出位置',running:true});
-    try{const result=await api('export',projectRef.current);if(result){setExportState({progress:1,label:'视频已导出',running:false,result});notice('视频导出完成');}else setExportState(null);}catch(error){setExportState(null);notice(error.message,'error');}
+    setExportState({progress:0,label:'正在自动导出到软件 exports 目录',running:true});
+    try{
+      const result=await api('export',projectRef.current,savedPathRef.current);
+      if(result){
+        if(result.project){
+          projectRef.current=result.project;setProject(result.project);setDirty(false);
+          if(result.projectPath)setSavedPath(result.projectPath);
+        }
+        setExportState({progress:1,label:'视频已自动保存到软件目录',running:false,result});
+        notice(`视频已自动保存到软件 exports 目录：${result.project?.lastExport?.name||''}`);
+      }else setExportState(null);
+    }catch(error){setExportState(null);notice(error.message,'error');}
   };
   const exportToJianying=()=>{
     setExportMenu(false);player.current?.pause();voicePlayer.current?.pause();setPlaying(false);
@@ -282,25 +293,32 @@ function App(){
         const nextUrl=clipSource(p,nextClipObj)?.url,prevUrl=clipSource(p,prevClipObj)?.url;
         selectedRef.current=next.clipId;setSelected(next.clipId);
         if(nextUrl&&prevUrl&&nextUrl!==prevUrl){
+          video.playbackRate=1;
           pendingVideoRef.current={time:next.sourceStart,play:true};
         }else{
-          video.currentTime=next.sourceStart;
-          video.play().catch(()=>{});
+          video.playbackRate=1;
+          if(Math.abs(video.currentTime-next.sourceStart)>0.08)video.currentTime=next.sourceStart;
+          if(video.paused)video.play().catch(()=>{});
         }
         if(next.kind==='voice'){if(part.kind!=='voice'||Math.abs(audio.currentTime-next.voiceStart)>.12)audio.currentTime=next.voiceStart;if(audio.paused)audio.play().catch(()=>{});}else audio.pause();
         setVoiceTime(next.start);setSourceTime(next.sourceStart);
       }else{
         const expected=part.sourceStart+local;
-        if(voiceClock&&!pendingVideoRef.current&&video.readyState>=1&&!video.seeking&&Math.abs(video.currentTime-expected)>.12)video.currentTime=expected;
+        if(voiceClock&&!pendingVideoRef.current&&video.readyState>=1&&!video.seeking){
+          const drift=expected-video.currentTime;
+          if(Math.abs(drift)>0.75||drift<-0.20){video.playbackRate=1;video.currentTime=expected;}
+          else if(drift>0.08){video.playbackRate=Math.min(1.45,1+drift*0.8);}
+          else if(video.playbackRate!==1){video.playbackRate=1;}
+        }else if(video.playbackRate!==1){video.playbackRate=1;}
         if(now-lastPaint>45){setVoiceTime(part.start+local);setSourceTime(expected);lastPaint=now;}
       }
       request=requestAnimationFrame(tick);
     };
-    request=requestAnimationFrame(tick);return()=>cancelAnimationFrame(request);
+    request=requestAnimationFrame(tick);return()=>{cancelAnimationFrame(request);if(player.current)player.current.playbackRate=1;};
   },[playing,mode,project?.settings.audio]);
   const seek=seconds=>{
     if(!player.current)return;
-    if(mode==='source'){player.current.currentTime=seconds;setSourceTime(seconds);return;}
+    if(mode==='source'||mode==='export'){player.current.currentTime=seconds;setSourceTime(seconds);return;}
     let remaining=seconds;
     for(let i=0;i<clips.length;i++){
       const c=clips[i],duration=c.end-c.start;
@@ -367,7 +385,25 @@ function App(){
       else if(e.code==='Space'){e.preventDefault();togglePlay();}
     };window.addEventListener('keydown',handler);return()=>window.removeEventListener('keydown',handler);
   });
-  useEffect(()=>{if(!native)return;return window.yingxu.onCommand(command=>({new:newProject,open:openProject,recent:showRecentProjects,save:saveProject,saveAndClose:()=>saveProject(true)}[command]?.()));});
+  useEffect(()=>{if(!native)return;return window.yingxu.onCommand(command=>({new:newProject,open:openProject,recent:showRecentProjects,save:saveProject,saveAndClose:()=>saveProject(true),autoSaveAndClose:()=>api('autoSaveAndClose',projectRef.current,savedPathRef.current,agentDraftRef.current).catch(()=>api('finishClose'))}[command]?.()));});
+  useEffect(()=>{
+    if(!native||!dirty||busy||exportState?.running||Boolean(activeJob?.running))return;
+    const snap=projectRef.current;
+    if(!snap)return;
+    const hasContent=Boolean(snap.source||snap.voice||snap.script||snap.clips?.length||snap.agentMessages?.length);
+    if(!hasContent)return;
+    const timer=setTimeout(async()=>{
+      if(projectRef.current!==snap||exportState?.running)return;
+      try{
+        const res=await api('archiveToRecent',snap,savedPathRef.current,agentDraftRef.current);
+        if(res?.archived&&res.path){
+          setSavedPath(res.path);setSavedAt(new Date().toISOString());
+          if(projectRef.current===snap)setDirty(false);
+        }
+      }catch{}
+    },1500);
+    return()=>clearTimeout(timer);
+  },[dirty,project,busy,exportState?.running]);
   const drop=async e=>{
     e.preventDefault();if(!native){notice('请在桌面版中拖入本地文件');return;}
     const files=[...e.dataTransfer.files];if(!files.length)return;
@@ -412,7 +448,7 @@ function App(){
           <Clock3 size={15}/>最近项目{runningProjects.length>0&&<span className="recent-running-badge"><LoaderCircle size={11} className="spin"/>{runningProjects.length}</span>}
         </button>
         <button className="button secondary" onClick={()=>saveProject()} disabled={!project||disabled}><Save size={15}/>保存项目</button>
-        <div className="export-menu-wrap"><button className="button primary" aria-haspopup="menu" aria-expanded={exportMenu} onClick={()=>setExportMenu(value=>!value)} disabled={!clips.length||disabled}><ArrowUpRight size={16}/>导出<ChevronDown size={13}/></button>{exportMenu&&<><button className="menu-dismiss" tabIndex={-1} aria-label="收起导出菜单" onClick={()=>setExportMenu(false)}/><div className="export-menu" role="menu"><button role="menuitem" onClick={exportProject}><Film size={17}/><span><strong>导出视频</strong><small>生成 MP4 视频文件</small></span></button><button role="menuitem" onClick={exportToJianying}><ArrowUpRight size={17}/><span><strong>导出到剪映</strong><small>生成可继续精剪的草稿</small></span></button></div></>}</div></div>
+        <div className="export-menu-wrap"><button className="button primary" aria-haspopup="menu" aria-expanded={exportMenu} onClick={()=>setExportMenu(value=>!value)} disabled={!clips.length||disabled}><ArrowUpRight size={16}/>导出<ChevronDown size={13}/></button>{exportMenu&&<><button className="menu-dismiss" tabIndex={-1} aria-label="收起导出菜单" onClick={()=>setExportMenu(false)}/><div className="export-menu" role="menu"><button role="menuitem" onClick={exportProject}><Film size={17}/><span><strong>导出视频</strong><small>自动保存到软件 exports 目录</small></span></button><button role="menuitem" onClick={exportToJianying}><ArrowUpRight size={17}/><span><strong>导出到剪映</strong><small>生成可继续精剪的草稿</small></span></button></div></>}</div></div>
     </header>
 
     <InspirationAgent api={api} native={native} project={project}
@@ -439,9 +475,11 @@ function App(){
 
     {workspace==='editor'&&<>
     <aside className="asset-panel">
-      <div className="panel-heading"><h2>素材库 <span>{[project?.source,project?.voice,project?.script].filter(Boolean).length.toString().padStart(2,'0')}</span></h2><IconButton icon={Plus} label="添加素材" onClick={()=>setModal('assets')} disabled={disabled}/></div>
-      <div className="asset-filters">{[['all','全部'],['source','视频'],['voice','音频'],['script','文案']].map(([key,label])=><button key={key} className={assetFilter===key?'active':''} onClick={()=>setAssetFilter(key)}>{label}</button>)}</div>
+      <div className="panel-heading"><h2>素材库 <span>{[project?.source,project?.voice,project?.script,exportedVideo].filter(Boolean).length.toString().padStart(2,'0')}</span></h2><IconButton icon={Plus} label="添加素材" onClick={()=>setModal('assets')} disabled={disabled}/></div>
+      <div className="asset-filters">{[['all','全部'],['source','视频'],...(exportedVideo?[['export','成片']]:[]),['voice','音频'],['script','文案']].map(([key,label])=><button key={key} className={assetFilter===key?'active':''} onClick={()=>setAssetFilter(key)}>{label}</button>)}</div>
       <div className="asset-list">
+        {exportedVideo&&['all','export'].includes(assetFilter)&&<button className={`asset-item ${mode==='export'?'asset-selected':''}`} onClick={()=>{setMode('export');player.current?.pause();setSourceTime(0);if(player.current)player.current.currentTime=0;}}>
+          <div className="asset-thumb video-thumb">{exportedVideo.posterUrl?<img src={exportedVideo.posterUrl} alt="已导出成片"/>:<Film size={16}/>}<Film size={11}/></div><div className="asset-copy"><strong title={exportedVideo.path}>{exportedVideo.name}</strong><span>{time(exportedVideo.duration)} <i/> 自动保存成片</span></div><span className="asset-type">成片</span></button>}
         {['all','source'].includes(assetFilter)&&sources.map((src,idx)=><button key={src.path} className={`asset-item ${mode==='source'&&activeVideoSource?.path===src.path?'asset-selected':''}`} onClick={()=>{setPreviewSourcePath(src.path);setMode('source');player.current?.pause();setSourceTime(0);if(player.current&&activeVideoSource?.path===src.path)player.current.currentTime=0;}}>
           <div className="asset-thumb video-thumb"><img src={src.posterUrl} alt="原片缩略图"/><Film size={11}/></div><div className="asset-copy"><strong title={src.name}>{src.name}</strong><span>{time(src.duration)} <i/> {src.width} × {src.height}</span></div><span className="asset-type">{sources.length>1?`原片${idx+1}`:'原片'}</span></button>)}
         {project?.voice&&['all','voice'].includes(assetFilter)&&<button className={`asset-item ${isVoicePlaying?'asset-selected':''}`} onClick={toggleVoice}><div className="asset-thumb audio-thumb"><AudioLines size={24}/></div><div className="asset-copy"><strong title={project.voice.name}>{project.voice.name}</strong><span>{time(project.voice.duration)} <i/> 点击试听</span></div><span className="asset-type">配音</span></button>}
@@ -457,21 +495,21 @@ function App(){
     </aside>
 
     <main className="preview-panel">
-      <div className="preview-header"><h2>画面预览</h2><div className="segmented preview-modes"><button className={mode==='timeline'?'active':''} onClick={()=>{setMode('timeline');player.current?.pause();if(clip)goClip(clip.id);}}>时间线</button><button className={mode==='source'?'active':''} onClick={()=>{setMode('source');player.current?.pause();}}>原片</button></div><span className="preview-resolution">{project?.settings.ratio||'16:9'}<span>30 FPS</span></span></div>
+      <div className="preview-header"><h2>画面预览</h2><div className="segmented preview-modes"><button className={mode==='timeline'?'active':''} onClick={()=>{setMode('timeline');player.current?.pause();if(clip)goClip(clip.id);}}>时间线</button><button className={mode==='source'?'active':''} onClick={()=>{setMode('source');player.current?.pause();}}>原片</button>{exportedVideo&&<button className={mode==='export'?'active':''} onClick={()=>{setMode('export');player.current?.pause();setSourceTime(0);if(player.current)player.current.currentTime=0;}}>成片</button>}</div>{mode==='export'&&exportedVideo&&<button className="text-button" onClick={()=>api('reveal',exportedVideo.path)} title={exportedVideo.path}>打开成片位置 <ArrowUpRight size={13}/></button>}<span className="preview-resolution">{project?.settings.ratio||'16:9'}<span>30 FPS</span></span></div>
       <div className="preview-space">
-        <div ref={stage} className={`video-stage ${project?.settings.ratio==='9:16'?'portrait':project?.settings.ratio==='4:3'?'ratio-4-3':''}`}>
-          {hasSource?<><video ref={player} src={activeVideoSource?.url||project.source.url} poster={activeVideoSource?.posterUrl||project.source.posterUrl} preload="metadata" style={videoTransformStyle(project?.settings)} muted={muted||(mode==='timeline'&&project.settings.audio!=='source'&&!(project.settings.audio==='story'&&clip?.audioRole==='original'))} onLoadedMetadata={()=>{if(!player.current)return;const pending=pendingVideoRef.current;if(pending){pendingVideoRef.current=null;player.current.currentTime=pending.time;setSourceTime(pending.time);if(pending.play)player.current.play().catch(()=>notice('此视频格式无法直接播放，可尝试 MP4（H.264）文件。','error'));}else{const t=modeRef.current==='timeline'?(clip?.start||0):0;player.current.currentTime=t;setSourceTime(t);}}} onTimeUpdate={updateTime} onPlay={()=>setPlaying(true)} onPause={()=>{if(pendingVideoRef.current?.play)return;if(player.current?.ended&&modeRef.current==='timeline'&&['voice','story'].includes(projectRef.current?.settings.audio))return;setPlaying(false);if(!audition.current)voicePlayer.current?.pause();}} onEnded={()=>{if(modeRef.current==='timeline'&&['voice','story'].includes(projectRef.current?.settings.audio))return;setPlaying(false);voicePlayer.current?.pause();}} onError={()=>notice('当前视频格式无法预览，请尝试 H.264 编码的 MP4。','error')} onClick={togglePlay}/>
-          {project.settings.blackBar&&<div className="subtitle-mask" style={{height:`${project.settings.barHeight/(project.settings.ratio==='9:16'?1920:1080)*100}%`}}/>}
-          <div className="preview-badge"><span/>{mode==='source'?(sources.length>1&&activeVideoSource?`原片预览 · ${activeVideoSource.name}`:'原片预览'):'试剪预览'}</div>
+        <div ref={stage} className={`video-stage ${mode!=='export'&&project?.settings.ratio==='9:16'?'portrait':mode!=='export'&&project?.settings.ratio==='4:3'?'ratio-4-3':''}`}>
+          {hasSource||exportedVideo?<><video ref={player} src={mode==='export'&&exportedVideo?exportedVideo.url:(activeVideoSource?.url||project.source.url)} poster={mode==='export'&&exportedVideo?(exportedVideo.posterUrl||activeVideoSource?.posterUrl):(activeVideoSource?.posterUrl||project.source.posterUrl)} preload="metadata" style={mode==='export'?undefined:videoTransformStyle(project?.settings)} muted={muted||(mode==='timeline'&&project.settings.audio!=='source'&&!(project.settings.audio==='story'&&clip?.audioRole==='original'))} onLoadedMetadata={()=>{if(!player.current)return;const pending=pendingVideoRef.current;if(pending){pendingVideoRef.current=null;player.current.currentTime=pending.time;setSourceTime(pending.time);if(pending.play)player.current.play().catch(()=>notice('此视频格式无法直接播放，可尝试 MP4（H.264）文件。','error'));}else{const t=modeRef.current==='timeline'?(clip?.start||0):0;player.current.currentTime=t;setSourceTime(t);}}} onTimeUpdate={updateTime} onPlay={()=>setPlaying(true)} onPause={()=>{if(pendingVideoRef.current?.play)return;if(player.current?.ended&&modeRef.current==='timeline'&&['voice','story'].includes(projectRef.current?.settings.audio))return;setPlaying(false);if(!audition.current)voicePlayer.current?.pause();}} onEnded={()=>{if(modeRef.current==='timeline'&&['voice','story'].includes(projectRef.current?.settings.audio))return;setPlaying(false);voicePlayer.current?.pause();}} onError={()=>notice('当前视频格式无法预览，请尝试 H.264 编码的 MP4。','error')} onClick={togglePlay}/>
+          {mode!=='export'&&project?.settings.blackBar&&<div className="subtitle-mask" style={{height:`${project.settings.barHeight/(project.settings.ratio==='9:16'?1920:1080)*100}%`}}/>}
+          <div className="preview-badge"><span/>{mode==='export'&&exportedVideo?`已保存成片 · ${exportedVideo.name}`:mode==='source'?(sources.length>1&&activeVideoSource?`原片预览 · ${activeVideoSource.name}`:'原片预览'):'试剪预览'}</div>
           {!playing&&<button className="stage-play" onClick={togglePlay} aria-label="播放画面"><Play size={25} fill="currentColor"/></button>}
           </>:<div className="empty-stage"><Clapperboard size={46} strokeWidth={1}/><h3>从一段原片开始</h3><p>导入素材，标记你想留下的画面。</p><button className="button primary" onClick={importFolder}><Plus size={16}/>导入素材</button><button className="text-button" onClick={loadDemo}>打开本次试剪示例 <ArrowRight size={13}/></button></div>}
           {busy&&<div className="loading-scrim"><LoaderCircle size={25} className="spin"/><span>{busy}</span></div>}
         </div>
       </div>
       <div className="transport">
-        <input type="range" className="seekbar" aria-label="播放进度" min="0" max={mode==='source'?(activeVideoSource?.duration||1):total||1} step="0.01" value={mode==='source'?sourceTime:timelineTime} disabled={!hasSource} onChange={e=>seek(Number(e.target.value))} style={{'--progress':`${(mode==='source'?sourceTime/(activeVideoSource?.duration||1):timelineTime/(total||1))*100}%`}}/>
-        <div className="transport-row"><div className="transport-left"><IconButton icon={Volume2} label={muted?'取消静音':'静音'} onClick={()=>setMuted(!muted)} active={muted}/><span className="time-display">{time(mode==='source'?sourceTime:timelineTime,true)}<span> / {time(mode==='source'?activeVideoSource?.duration:total,true)}</span></span></div>
-          <div className="playback-buttons"><IconButton icon={ChevronLeft} label="上一个片段" onClick={()=>goClip(clips[Math.max(0,clipIndex-1)]?.id)} disabled={!clips.length}/><button className="transport-play" onClick={togglePlay} aria-label={playing?'暂停':'播放'} disabled={!hasSource}>{playing?<Pause size={18} fill="currentColor"/>:<Play size={18} fill="currentColor"/>}</button><IconButton icon={ChevronRight} label="下一个片段" onClick={()=>goClip(clips[Math.min(clips.length-1,clipIndex+1)]?.id)} disabled={!clips.length}/></div>
+        <input type="range" className="seekbar" aria-label="播放进度" min="0" max={mode==='export'?(exportedVideo?.duration||1):mode==='source'?(activeVideoSource?.duration||1):total||1} step="0.01" value={mode==='source'||mode==='export'?sourceTime:timelineTime} disabled={!hasSource&&!exportedVideo} onChange={e=>seek(Number(e.target.value))} style={{'--progress':`${((mode==='source'||mode==='export'?sourceTime:timelineTime)/((mode==='export'?(exportedVideo?.duration||1):mode==='source'?(activeVideoSource?.duration||1):total||1)))*100}%`}}/>
+        <div className="transport-row"><div className="transport-left"><IconButton icon={Volume2} label={muted?'取消静音':'静音'} onClick={()=>setMuted(!muted)} active={muted}/><span className="time-display">{time(mode==='source'||mode==='export'?sourceTime:timelineTime,true)}<span> / {time(mode==='export'?exportedVideo?.duration:mode==='source'?activeVideoSource?.duration:total,true)}</span></span></div>
+          <div className="playback-buttons"><IconButton icon={ChevronLeft} label="上一个片段" onClick={()=>goClip(clips[Math.max(0,clipIndex-1)]?.id)} disabled={!clips.length||mode==='export'}/><button className="transport-play" onClick={togglePlay} aria-label={playing?'暂停':'播放'} disabled={!hasSource&&!exportedVideo}>{playing?<Pause size={18} fill="currentColor"/>:<Play size={18} fill="currentColor"/>}</button><IconButton icon={ChevronRight} label="下一个片段" onClick={()=>goClip(clips[Math.min(clips.length-1,clipIndex+1)]?.id)} disabled={!clips.length||mode==='export'}/></div>
           <div className="transport-right"><span className="preview-quality">适应画布</span><IconButton icon={Expand} label="全屏预览" onClick={()=>stage.current?.requestFullscreen?.()}/></div>
         </div>
       </div>
@@ -539,7 +577,7 @@ function App(){
     {project?.voice&&<audio ref={voicePlayer} src={project.voice.url} onPlay={()=>setIsVoicePlaying(true)} onPause={()=>setIsVoicePlaying(false)} onEnded={()=>setIsVoicePlaying(false)} muted={muted}/>}
     {toast&&<div className={`toast ${toast.type}`} role="status">{toast.type==='error'?<X size={17}/>:<CheckCircle2 size={17}/>}<span>{toast.text}</span><button onClick={()=>setToast(null)} aria-label="关闭提示"><X size={14}/></button></div>}
     {(activeJob?.running||activeJob?.error)&&modal!=='tools'&&<div className={`global-tool-progress ${activeJob.error?'is-error':''}`}>{activeJob.error?<AlertCircle size={17}/>:<LoaderCircle size={17} className="spin"/>}<strong>{activeJob.error?`执行中断：${activeJob.label}`:activeJob.label}</strong><span>{activeJob.error?'已保留已完成进度':`${Math.round((activeJob.progress||0)*100)}%`}</span>{activeJob.running?<button onClick={()=>api('cancelTool',activeJob.projectId||'')}>取消</button>:<button onClick={dismissJob}>关闭</button>}<div className="progress-track"><span style={{width:`${(activeJob.progress||0)*100}%`}}/></div></div>}
-    {exportState&&<div className={`export-progress ${exportState.result?.isDraft?'draft-export-state':''}`}><div className="export-progress-heading">{exportState.running?<LoaderCircle size={18} className="spin"/>:exportState.result?.isDraft&&!exportState.result.registered?<AlertCircle size={18}/>:<CheckCircle2 size={18}/>}<strong>{exportState.label}</strong><span>{Math.round(exportState.progress*100)}%</span><IconButton icon={X} label={exportState.running?'取消导出':'关闭导出结果'} onClick={()=>exportState.running?api('cancelExport'):setExportState(null)}/></div><div className="progress-track"><span style={{width:`${exportState.progress*100}%`}}/></div>{exportState.result?.isDraft&&!exportState.result.registered&&<><p className="draft-register-note">{exportState.result.registerMessage||'草稿文件已生成，但还没有加入剪映的草稿列表。请完全退出剪映（包括右下角托盘），再点下面按钮。'}</p><button className="button primary draft-register-button" onClick={registerExportDraft} disabled={Boolean(activeJob?.running)}>加入剪映草稿列表</button></>}{exportState.result&&<button className="text-button" onClick={()=>api('reveal',exportState.result.path)}>打开草稿所在位置 <ArrowUpRight size={13}/></button>}</div>}
+    {exportState&&<div className={`export-progress ${exportState.result?.isDraft?'draft-export-state':''}`}><div className="export-progress-heading">{exportState.running?<LoaderCircle size={18} className="spin"/>:exportState.result?.isDraft&&!exportState.result.registered?<AlertCircle size={18}/>:<CheckCircle2 size={18}/>}<strong>{exportState.label}</strong><span>{Math.round(exportState.progress*100)}%</span><IconButton icon={X} label={exportState.running?'取消导出':'关闭导出结果'} onClick={()=>exportState.running?api('cancelExport'):setExportState(null)}/></div><div className="progress-track"><span style={{width:`${exportState.progress*100}%`}}/></div>{exportState.result?.isDraft&&!exportState.result.registered&&<><p className="draft-register-note">{exportState.result.registerMessage||'草稿文件已生成，但还没有加入剪映的草稿列表。请完全退出剪映（包括右下角托盘），再点下面按钮。'}</p><button className="button primary draft-register-button" onClick={registerExportDraft} disabled={Boolean(activeJob?.running)}>加入剪映草稿列表</button></>}{exportState.result&&<div className="export-progress-actions">{!exportState.result.isDraft&&exportedVideo&&<button className="text-button" onClick={()=>{setMode('export');setSourceTime(0);if(player.current)player.current.currentTime=0;}}>立即预览成片 <Play size={13}/></button>}<button className="text-button" onClick={()=>api('reveal',exportState.result.path)}>{exportState.result.isDraft?'打开草稿所在位置':'打开视频所在位置'} <ArrowUpRight size={13}/></button></div>}</div>}
     {modal&&<div className="modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setModal(null);}}><section className={`modal ${modal==='script'?'script-modal':''} ${modal==='tools'||modal==='voice'?'tools-modal':''} ${modal==='recent'?'recent-modal':''} ${modal==='exportDraft'?'export-draft-modal':''}`} role="dialog" aria-modal="true" aria-label={{tools:'工具与设置',assets:'导入素材',script:'解说文案',recent:'最近项目',voice:'声音克隆设置',exportDraft:'导出到剪映'}[modal]}><div className="modal-heading"><div><span className="eyebrow">映序 / 本地工作区</span><h2>{{tools:'工具与设置',assets:'导入素材',script:'解说文案',recent:'最近项目',voice:'声音克隆设置',exportDraft:'导出到剪映'}[modal]}</h2></div><IconButton icon={X} label="关闭窗口" onClick={()=>setModal(null)}/></div>
       {modal==='exportDraft'&&<form className="export-draft-form" onSubmit={confirmExportToJianying}>
         <label className="draft-name-field">

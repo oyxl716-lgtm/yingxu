@@ -179,12 +179,14 @@ function validateProject(input) {
         mode:String(input.analysis.sourceIndex.mode||'chapters').slice(0,40),
         model:String(input.analysis.sourceIndex.model||'').slice(0,120),
         createdAt:Number(input.analysis.sourceIndex.createdAt)||Date.now(),
+        ...(typeof input.analysis.sourceIndex.overview==='string'&&input.analysis.sourceIndex.overview.trim()?{overview:input.analysis.sourceIndex.overview.slice(0,24000)}:{}),
         ...(Array.isArray(input.analysis.sourceIndex.sources)?{sources:input.analysis.sourceIndex.sources.slice(0,50).filter(s=>s&&typeof s.path==='string').map(s=>({
           path:String(s.path),
           name:String(s.name||path.basename(s.path)).slice(0,160),
           duration:Number(s.duration)||0,
           fingerprint:String(s.fingerprint||'').slice(0,128),
           mode:String(s.mode||'chapters').slice(0,40),
+          ...(typeof s.overview==='string'&&s.overview.trim()?{overview:s.overview.slice(0,24000)}:{}),
           chapters:(Array.isArray(s.chapters)?s.chapters:[]).slice(0,120).filter(c=>c&&typeof c.summary==='string').map(c=>({
             start:Math.max(0,Number(c.start)||0),
             end:Math.max(0,Math.min(Number(s.duration)||totalSourcesDuration,Number(c.end)||0)),
@@ -205,11 +207,32 @@ function validateProject(input) {
     const primarySourceProxy=p.sources.length>1?{...p.source,duration:totalSourcesDuration}:p.source;
     p.analysis={source:cleanTranscript(input.analysis.source,primarySourceProxy),...(sourceAnalyses.length?{sources:sourceAnalyses}:{}),voice:cleanTranscript(input.analysis.voice,p.voice),...(sourceIndex?{sourceIndex}:{})};
   }
+  if(typeof input.backgroundNotes==='string'&&input.backgroundNotes.trim()){
+    p.backgroundNotes=input.backgroundNotes.trim().slice(0,12000);
+  }
   if(Array.isArray(input.agentMessages)){
     p.agentMessages=input.agentMessages.slice(-80)
       .filter(m=>m&&(m.role==='user'||m.role==='assistant')&&typeof m.content==='string'&&m.content.trim())
       .map(m=>({id:typeof m.id==='string'?m.id.slice(0,64):id(),role:m.role,content:m.content.slice(0,40000),createdAt:Number(m.createdAt)||Date.now()}));
   }
+  const cleanExportItem=item=>{
+    if(!item||typeof item.path!=='string'||!path.isAbsolute(item.path))return null;
+    return {
+      path:item.path,
+      name:String(item.name||path.basename(item.path)).slice(0,160),
+      duration:Math.max(0,Number(item.duration)||0),
+      width:Math.max(0,Math.round(Number(item.width)||0)),
+      height:Math.max(0,Math.round(Number(item.height)||0)),
+      size:Math.max(0,Math.round(Number(item.size)||0)),
+      exportedAt:typeof item.exportedAt==='string'?item.exportedAt.slice(0,40):'',
+    };
+  };
+  if(Array.isArray(input.exports)){
+    const cleaned=input.exports.map(cleanExportItem).filter(Boolean).slice(0,10);
+    if(cleaned.length)p.exports=cleaned;
+  }
+  const lastExp=cleanExportItem(input.lastExport)||p.exports?.[0]||null;
+  if(lastExp)p.lastExport=lastExp;
   if(Array.isArray(input.matches)&&input.matches.length<=500&&p.analysis?.source&&p.analysis?.voice){
     p.matches=input.matches.filter(r=>Number.isFinite(r.voiceStart)&&Number.isFinite(r.voiceEnd)&&r.voiceStart>=0&&r.voiceEnd>r.voiceStart&&r.voiceEnd<=p.voice.duration+.1)
       .map(r=>({id:String(r.id),text:String(r.text||'').slice(0,3000),scriptText:String(r.scriptText||'').slice(0,6000),voiceStart:r.voiceStart,voiceEnd:r.voiceEnd,

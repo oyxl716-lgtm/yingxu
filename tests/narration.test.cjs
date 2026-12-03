@@ -1,4 +1,4 @@
-const {test}=require('node:test'),assert=require('node:assert/strict'),path=require('node:path');
+const {test}=require('node:test'),assert=require('node:assert/strict'),path=require('node:path'),fs=require('node:fs'),os=require('node:os');
 const n=require('../electron/narration.cjs'),a=require('../electron/automation.cjs'),e=require('../electron/engine.cjs');
 test('visual action lookup uses the action scene itself, not the preceding dialogue window',()=>{
   const scene=require('../electron/scene-index.cjs');
@@ -30,4 +30,35 @@ test('failed intermediate AI review never silently replaces the project with loc
   p.analysis={source:{path:p.source.path,segments:[{start:20,end:24,text:'到齐进屋'}]},voice:{...p.voice,segments:[{start:0,end:3,text:'大家到齐'},{start:3,end:6,text:'进屋开会'},{start:6,end:9,text:'会议结束'}]}};
   let calls=0;await assert.rejects(a.autoTimeline(p,{review:async()=>{if(++calls===2)throw new Error('429');return {index:0};}}),/429.*原时间线已保留/);
   assert.equal(calls,2);assert.deepEqual(p.clips,[]);
+});
+test('acoustic valley refinement prevents cutting mid-syllable when word end timestamps sit early',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'yx-narration-'));
+  const wavPath=path.join(dir,'voice.wav');
+  try{
+    const sr=16000,dur=2.6,frames=Math.round(sr*dur);
+    const buf=Buffer.alloc(44+frames*2);
+    buf.write('RIFF',0);buf.writeUInt32LE(36+frames*2,4);buf.write('WAVE',8);
+    buf.write('fmt ',12);buf.writeUInt32LE(16,16);buf.writeUInt16LE(1,20);buf.writeUInt16LE(1,22);
+    buf.writeUInt32LE(sr,24);buf.writeUInt32LE(sr*2,28);buf.writeUInt16LE(2,32);buf.writeUInt16LE(16,34);
+    buf.write('data',36);buf.writeUInt32LE(frames*2,40);
+    for(let i=0;i<frames;i++){
+      const t=i/sr;
+      const voiced=(t>=0.1&&t<1.48)||(t>=1.66&&t<2.5);
+      const sample=voiced?Math.round(Math.sin(2*Math.PI*220*t)*12000):0;
+      buf.writeInt16LE(sample,44+i*2);
+    }
+    fs.writeFileSync(wavPath,buf);
+    const env=n.readWavEnvelope(wavPath);
+    assert.ok(env&&env.rms.length>=250);
+    const voice={path:wavPath,duration:dur,segments:[{start:0,end:2.5,text:'第一句的最后一个字第二句话紧接着',words:[
+      {start:0.1,end:1.0,text:'第一句的最后一个'},{start:1.0,end:1.2,text:'字'},
+      {start:1.2,end:1.9,text:'第二句话'},{start:1.9,end:2.5,text:'紧接着'}]}]};
+    const script={text:'第一句的最后一个字，\n第二句话紧接着。'};
+    const rows=n.alignNarration(voice,script);
+    assert.equal(rows.length,2);
+    assert.ok(rows[0].voiceEnd>=1.48&&rows[0].voiceEnd<=1.68,`expected silence-valley cut, got ${rows[0].voiceEnd}`);
+    assert.equal(rows[1].voiceStart,rows[0].voiceEnd);
+    const cutBin=Math.min(env.rms.length-1,Math.floor(rows[0].voiceEnd/env.step));
+    assert.ok(env.rms[cutBin]<0.02,`expected quiet RMS at cut bin, got ${env.rms[cutBin]}`);
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });

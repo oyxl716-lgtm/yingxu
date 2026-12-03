@@ -3,15 +3,21 @@ const path=require('node:path');
 const crypto=require('node:crypto');
 
 // Store references only. Removing history never removes a project or its media.
-function recentProjects(userData){
+function recentProjects(userData,options={}){
   const file=path.join(userData,'recent-projects.json');
+  const projectsDir=options.projectsDir||'';
   let queue=Promise.resolve();
   const key=value=>path.normalize(value).toLowerCase();
   const valid=item=>item&&typeof item.path==='string'&&path.isAbsolute(item.path)&&path.extname(item.path).toLowerCase()==='.yingxu';
+  const isAutoSavedDir=projectFile=>{
+    const dirKey=key(path.dirname(projectFile));
+    return dirKey===key(path.join(userData,'recovery'))||(Boolean(projectsDir)&&dirKey===key(projectsDir));
+  };
   const normalize=items=>{
     const seen=new Set();
     return items.filter(valid).map(item=>({path:item.path,name:String(item.name||path.basename(item.path,'.yingxu')),
       ...(item.projectId?{projectId:String(item.projectId)}:{}),
+      ...(typeof item.exportPath==='string'&&path.isAbsolute(item.exportPath)?{exportPath:item.exportPath,exportName:String(item.exportName||path.basename(item.exportPath)).slice(0,160)}:{}),
       openedAt:typeof item.openedAt==='string'?item.openedAt:null,recovery:Boolean(item.recovery)}))
       .filter(item=>{const id=key(item.path);if(seen.has(id))return false;seen.add(id);return true;})
       .sort((a,b)=>(Date.parse(b.openedAt)||0)-(Date.parse(a.openedAt)||0)).slice(0,50);
@@ -50,15 +56,20 @@ function recentProjects(userData){
   return {
     list:()=>serial(async()=>Promise.all((await read()).map(async item=>{
       let available=false;try{available=(await fs.stat(item.path)).isFile();}catch{}
-      return {...item,available};
+      let exportAvailable=false;
+      if(item.exportPath){try{exportAvailable=(await fs.stat(item.exportPath)).isFile();}catch{}}
+      return {...item,available,exportAvailable};
     }))),
-    remember:(projectFile,name,projectId)=>serial(async()=>{
+    remember:(projectFile,name,projectId,extra={})=>serial(async()=>{
       if(!valid({path:projectFile}))throw new Error('请选择 .yingxu 项目文件。');
       const items=await read();
       const existing=items.find(item=>key(item.path)===key(projectFile));
       const cleanId=projectId?String(projectId):(existing?.projectId||'');
-      return write(normalize([{path:projectFile,name,...(cleanId?{projectId:cleanId}:{}),openedAt:new Date().toISOString(),
-        recovery:key(path.dirname(projectFile))===key(path.join(userData,'recovery'))},...items.filter(item=>key(item.path)!==key(projectFile))]));
+      const expPath=typeof extra?.exportPath==='string'&&path.isAbsolute(extra.exportPath)?extra.exportPath:existing?.exportPath;
+      const expName=expPath?String(extra?.exportName||existing?.exportName||path.basename(expPath)).slice(0,160):undefined;
+      const rec=extra?.recovery!==undefined?Boolean(extra.recovery):isAutoSavedDir(projectFile);
+      return write(normalize([{path:projectFile,name,...(cleanId?{projectId:cleanId}:{}),...(expPath?{exportPath:expPath,exportName:expName}:{}),openedAt:new Date().toISOString(),
+        recovery:rec},...items.filter(item=>key(item.path)!==key(projectFile))]));
     }),
     remove:projectFile=>serial(async()=>{
       if(typeof projectFile!=='string')throw new Error('项目记录无效。');

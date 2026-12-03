@@ -1,6 +1,9 @@
 // Align script clauses to recorded words. Never regroup across script sentences.
 const crypto=require('node:crypto');
-const normalize=s=>String(s||'').normalize('NFKC').replace(/[^\p{L}\p{N}]/gu,'').toLowerCase();
+const fs=require('node:fs');
+const {spawn}=require('node:child_process');
+const {toSimplified}=require('./zh-norm.cjs');
+const normalize=s=>toSimplified(String(s||'').normalize('NFKC')).replace(/[^\p{L}\p{N}]/gu,'').toLowerCase();
 const frame=s=>Math.round(s*30);
 
 function paragraphs(text){
@@ -50,7 +53,139 @@ function clauses(paragraph){
   if(prefix){if(out.length)out[out.length-1]+=prefix;else out.push(prefix);}
   return out;
 }
-function alignNarration(voice,script){
+const ENVELOPE_STEP=0.01;
+function envelopeFromFloat32(samples,sampleRate){
+  const samplesPerBin=Math.max(1,Math.round(sampleRate*ENVELOPE_STEP));
+  const total=samples.length,bins=Math.ceil(total/samplesPerBin);
+  const rms=new Float32Array(bins);
+  for(let b=0;b<bins;b++){
+    const start=b*samplesPerBin,end=Math.min(total,start+samplesPerBin);
+    let sumSq=0;
+    for(let s=start;s<end;s++){const v=samples[s];sumSq+=v*v;}
+    rms[b]=Math.sqrt(sumSq/Math.max(1,end-start));
+  }
+  return {step:ENVELOPE_STEP,rms};
+}
+function readWavEnvelope(filePath){
+  if(!filePath||typeof filePath!=='string')return null;
+  let buf;
+  try{buf=fs.readFileSync(filePath);}catch{return null;}
+  if(buf.length<44||buf.toString('ascii',0,4)!=='RIFF'||buf.toString('ascii',8,12)!=='WAVE')return null;
+  let format=0,channels=0,sampleRate=0,bits=0,dataOffset=-1,dataBytes=0;
+  let offset=12;
+  while(offset+8<=buf.length){
+    const id=buf.toString('ascii',offset,offset+4);
+    const size=buf.readUInt32LE(offset+4);
+    const dataStart=offset+8;
+    const dataEnd=Math.min(buf.length,dataStart+size);
+    if(id==='fmt '&&size>=16){
+      format=buf.readUInt16LE(dataStart);
+      channels=buf.readUInt16LE(dataStart+2);
+      sampleRate=buf.readUInt32LE(dataStart+4);
+      bits=buf.readUInt16LE(dataStart+14);
+      if(format===0xFFFE&&size>=40)format=buf.readUInt16LE(dataStart+24);
+    }else if(id==='data'){
+      dataOffset=dataStart;dataBytes=dataEnd-dataStart;
+      if(sampleRate)break;
+    }
+    offset=dataStart+size+(size&1);
+  }
+  const supported=(format===1&&(bits===16||bits===24||bits===32))||(format===3&&bits===32);
+  if(!supported||channels<1||sampleRate<100||dataOffset<0||dataBytes<=0)return null;
+  const bytesPerSample=bits/8,frameSize=channels*bytesPerSample,frames=Math.floor(dataBytes/frameSize);
+  if(!frames)return null;
+  const mono=new Float32Array(frames);
+  for(let f=0;f<frames;f++){
+    let sum=0;const base=dataOffset+f*frameSize;
+    for(let c=0;c<channels;c++){
+      const p=base+c*bytesPerSample;
+      if(format===3)sum+=buf.readFloatLE(p);
+      else if(bits===16)sum+=buf.readInt16LE(p)/32768;
+      else if(bits===24){
+        let v=buf[p]|(buf[p+1]<<8)|(buf[p+2]<<16);
+        if(v&0x800000)v|=~0xFFFFFF;
+        sum+=v/8388608;
+      }else sum+=buf.readInt32LE(p)/2147483648;
+    }
+    mono[f]=sum/channels;
+  }
+  return envelopeFromFloat32(mono,sampleRate);
+}
+function decodeEnvelopeWithFfmpeg(filePath,ffmpegPath){
+  if(!filePath||!ffmpegPath)return Promise.resolve(null);
+  return new Promise(resolve=>{
+    let settled=false;
+    const finish=val=>{if(!settled){settled=true;resolve(val);}};
+    let proc;
+    try{
+      proc=spawn(ffmpegPath,['-hide_banner','-loglevel','error','-i',filePath,'-ac','1','-ar','8000','-f','f32le','pipe:1'],
+        {windowsHide:true,stdio:['ignore','pipe','ignore']});
+    }catch{finish(null);return;}
+    const chunks=[];
+    const timer=setTimeout(()=>{try{proc.kill('SIGKILL');}catch{}finish(null);},30000);
+    proc.stdout.on('data',chunk=>chunks.push(chunk));
+    proc.on('error',()=>{clearTimeout(timer);finish(null);});
+    proc.on('close',code=>{
+      clearTimeout(timer);
+      if(code!==0){finish(null);return;}
+      const raw=Buffer.concat(chunks);
+      const count=Math.floor(raw.length/4);
+      if(!count){finish(null);return;}
+      const samples=new Float32Array(count);
+      for(let i=0;i<count;i++)samples[i]=raw.readFloatLE(i*4);
+      finish(envelopeFromFloat32(samples,8000));
+    });
+  });
+}
+function smoothEnvelope(envelope){
+  const rms=envelope?.rms;
+  if(!rms?.length)return null;
+  const out=new Float32Array(rms.length);
+  for(let i=0;i<rms.length;i++){
+    const a=Math.max(0,i-1),b=Math.min(rms.length-1,i+1);
+    let s=0;for(let k=a;k<=b;k++)s+=rms[k];
+    out[i]=s/(b-a+1);
+  }
+  return {step:envelope.step||ENVELOPE_STEP,smooth:out};
+}
+function nextTokenStartAfter(chars,nextFirstIndex,nextLastIndex,firstTokenStart){
+  if(nextFirstIndex==null)return Infinity;
+  for(let k=nextFirstIndex+1;k<=nextLastIndex;k++){
+    if(chars[k].tokenStart>firstTokenStart+0.001)return chars[k].tokenStart;
+  }
+  const following=chars[nextLastIndex+1];
+  return following&&following.tokenStart>firstTokenStart+0.001?following.tokenStart:Infinity;
+}
+function refineBoundary(oldBoundary,last,next,nextSecondStart,smoothed,minTime,duration){
+  if(!smoothed?.smooth?.length)return oldBoundary;
+  const {step,smooth}=smoothed;
+  const backFloor=Math.max(oldBoundary-0.12,last.start-0.04);
+  const winStart=Math.max(minTime,Math.min(oldBoundary-0.02,Math.max(backFloor,last.tokenStart)));
+  const winEnd=Math.min(
+    duration,
+    oldBoundary+0.48,
+    Math.max(oldBoundary+0.14,(next.tokenEnd??oldBoundary)+0.08),
+    Number.isFinite(nextSecondStart)?nextSecondStart+0.02:Infinity
+  );
+  if(winEnd<=winStart+step)return oldBoundary;
+  const kStart=Math.max(0,Math.floor(winStart/step));
+  const kEnd=Math.min(smooth.length-1,Math.ceil(winEnd/step));
+  if(kEnd<=kStart)return oldBoundary;
+  let minVal=Infinity,maxVal=0,minBin=kStart;
+  for(let k=kStart;k<=kEnd;k++){
+    const v=smooth[k];
+    if(v<minVal){minVal=v;minBin=k;}
+    if(v>maxVal)maxVal=v;
+  }
+  if(maxVal<=0.005)return oldBoundary;
+  const threshold=Math.max(minVal*1.35,minVal+Math.max(0.003,(maxVal-minVal)*0.06));
+  let L=minBin,R=minBin;
+  while(L>kStart&&smooth[L-1]<=threshold)L--;
+  while(R<kEnd&&smooth[R+1]<=threshold)R++;
+  const refined=(L+(R-L)*0.65)*step;
+  return Math.max(minTime,Math.min(winEnd,refined));
+}
+function alignNarration(voice,script,envelope=null){
   if(!voice?.segments?.length)throw new Error('请先识别解说配音。');
   const chars=timedCharacters(voice),heard=chars.map(c=>c.text).join('');
   if(!chars.length)throw new Error('配音识别结果没有有效时间，请重新识别。');
@@ -71,12 +206,17 @@ function alignNarration(voice,script){
       offset+=count;
     }
   }
+  const rawEnvelope=envelope?.rms?.length?envelope:readWavEnvelope(voice.path);
+  const smoothed=smoothEnvelope(rawEnvelope);
   const rows=[];let cursor=0;
   for(let i=0;i<units.length;i++){
     const unit=units[i],first=chars[unit.first],last=chars[unit.last];
-    const next=units[i+1]?chars[units[i+1].first]:null;
-    // Do not allocate the start of the following spoken clause to this picture.
-    const boundary=next?Math.min(last.end,next.start):voice.duration;
+    const nextUnit=units[i+1]||null,next=nextUnit?chars[nextUnit.first]:null;
+    // Do not allocate the start of the following spoken clause to this picture,
+    // and snap inter-clause boundaries to the acoustic valley instead of mid-syllable.
+    const rawBoundary=next?Math.min(last.end,next.start):voice.duration;
+    const nextSecondStart=next?nextTokenStartAfter(chars,nextUnit.first,nextUnit.last,next.tokenStart):Infinity;
+    const boundary=next?refineBoundary(rawBoundary,last,next,nextSecondStart,smoothed,cursor/30+0.04,voice.duration):voice.duration;
     const end=i===units.length-1?frame(voice.duration):Math.min(frame(voice.duration),frame(boundary));
     if(end<=cursor){if(rows.length)rows.at(-1).text+=unit.text;continue;}
     rows.push({id:crypto.randomUUID(),text:unit.text,scriptText:unit.scriptText,
@@ -104,4 +244,4 @@ function auditTimeline(project){
   if(errors.length)throw new Error(errors[0]+'，请重新自动匹配。');
   return {frames:total,narrationFrames:cursor,clauses:project.matches?.length||0,frameRate:30};
 }
-module.exports={paragraphs,normalize,timedCharacters,alignment,clauses,alignNarration,auditTimeline};
+module.exports={paragraphs,normalize,timedCharacters,alignment,clauses,readWavEnvelope,decodeEnvelopeWithFfmpeg,refineBoundary,alignNarration,auditTimeline};

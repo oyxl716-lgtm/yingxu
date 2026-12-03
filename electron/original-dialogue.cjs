@@ -20,24 +20,52 @@ function extendBoundedHit(text, rawHit, allSegments, source) {
   };
 }
 
+const NON_DIALOGUE_SPEAKERS = /^(?:旁白|解说|解说词|画外音|文案|注|备注|提示)$/;
+
 function parseScript(text) {
   const parts = [];
   let original = false;
+  let expectingFirstLine = false;
   for (const raw of String(text || '').split(/\n+/)) {
     const line = raw.trim();
     if (!line) continue;
-    const marker = /^[【\[（(]?(?:原画|原声|原片对白)[】\]）)]?\s*[:：]?\s*(.*)$/.exec(line);
+    const wrappedMarker = /^[【\[（(]\s*(?:原画|原声|原片对白|原片原声)\s*[：:]\s*(.+?)\s*[】\]）)]$/.exec(line);
+    const marker = wrappedMarker
+      ? [line, wrappedMarker[1]]
+      : /^(?:[【\[（(](?:原画|原声|原片对白|原片原声)[】\]）)]\s*[:：]?|(?:原画|原声|原片对白|原片原声)\s*(?:[:：]|$))\s*(.*)$/.exec(line);
     if (marker) {
       original = true;
+      expectingFirstLine = !marker[1];
       if (!marker[1]) continue;
     }
-    const value = marker ? marker[1] : line;
-    const quote = /^(?:([^：:“「]{1,16})[：:]\s*)?[“「](.*)[”」]\s*$/.exec(value);
+    const value = (marker ? marker[1] : line).trim();
+    const quote = /^(?:([^：:，,。！？!?、；;“「"'『\s][^：:，,。！？!?、；;“「"'『]{0,15})[：:]\s*)?(?:[“「『](.*)[”」』]|"(.*)"|'(.*)')\s*$/.exec(value);
     if (original && quote) {
-      parts.push({ kind: 'original', speaker: quote[1] || '', text: quote[2] });
+      const speaker = (quote[1] || '').trim();
+      if (!NON_DIALOGUE_SPEAKERS.test(speaker)) {
+        const spoken = (quote[2] ?? quote[3] ?? quote[4] ?? '').trim();
+        if (spoken) {
+          parts.push({ kind: 'original', speaker, text: spoken });
+          expectingFirstLine = false;
+          continue;
+        }
+      }
+    }
+    const speakerLine = original
+      ? /^([^：:，,。！？!?、；;“「"'『\s][^：:，,。！？!?、；;“「"'『]{0,15})[：:]\s*(.+)$/.exec(value)
+      : null;
+    if (original && speakerLine && !NON_DIALOGUE_SPEAKERS.test(speakerLine[1].trim())) {
+      parts.push({ kind: 'original', speaker: speakerLine[1].trim(), text: speakerLine[2].trim() });
+      expectingFirstLine = false;
+      continue;
+    }
+    if (original && (marker || expectingFirstLine) && !/^旁白[：:]|^解说[：:]/.test(value)) {
+      parts.push({ kind: 'original', speaker: '', text: value });
+      expectingFirstLine = false;
       continue;
     }
     original = false;
+    expectingFirstLine = false;
     parts.push({ kind: 'narration', text: value });
   }
   return parts;
@@ -168,11 +196,24 @@ function locateQuote(text, chars, near = 0) {
 
 function matchNarrationSlot(rows, rowCursor, nextText) {
   const key = normalize(nextText);
-  return rows.findIndex((r, j) => {
+  if (!key) return -1;
+  const exact = rows.findIndex((r, j) => {
     if (j < rowCursor) return false;
     const rs = normalize(r.scriptText), rt = normalize(r.text);
-    return rs === key || (rt.length >= 5 && (key.startsWith(rt) || key.includes(rt)));
+    return rs === key || (rs.length >= 4 && key.includes(rs)) || (rt.length >= 4 && (key.startsWith(rt) || key.includes(rt)));
   });
+  if (exact >= 0) return exact;
+  let best = -1, bestScore = 0;
+  for (let j = rowCursor; j < rows.length; j++) {
+    const rt = normalize(rows[j].text);
+    if (rt.length < 4) continue;
+    const ratio = sharedCharCount(rt, key) / rt.length;
+    if (ratio >= 0.72 && ratio > bestScore) {
+      bestScore = ratio;
+      best = j;
+    }
+  }
+  return best;
 }
 
 function sourceTimedChars(project) {

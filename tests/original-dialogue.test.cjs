@@ -15,6 +15,63 @@ test('explicit original markers are separated from narration, and quoted narrati
   assert.deepEqual(parseScript(`原画：\n甲：“${quote}”\n${first}\n他想起了“以前的承诺”。`).map(p=>p.kind),['original','narration','narration']);
   assert.deepEqual(narration.paragraphs(fixture().script.text),[first,second]);
 });
+test('unquoted speaker dialogue, inline markers and ASCII quotes under 【原画】 are parsed consistently',async()=>{
+  const script=[
+    '【原画】',
+    '周总理：我今天发烧的事儿，不要跟任何人讲啊。',
+    '警卫员：我已经汇报给毛主席了。',
+    '这段看似斗嘴的对话，其实藏着周总理最让人心疼的一面。',
+    '原画：邓颖超："你饭也不吃，回来就坐在这里发呆。"',
+    '【原画：周总理：岸英牺牲了。】',
+    '老友离去，晚辈牺牲。',
+    '毛主席：没有原画标记时即使有冒号也属于旁白或引用'
+  ].join('\n');
+  const parsed=parseScript(script);
+  assert.deepEqual(parsed.map(p=>({kind:p.kind,speaker:p.speaker||'',text:p.text})),[
+    {kind:'original',speaker:'周总理',text:'我今天发烧的事儿，不要跟任何人讲啊。'},
+    {kind:'original',speaker:'警卫员',text:'我已经汇报给毛主席了。'},
+    {kind:'narration',speaker:'',text:'这段看似斗嘴的对话，其实藏着周总理最让人心疼的一面。'},
+    {kind:'original',speaker:'邓颖超',text:'你饭也不吃，回来就坐在这里发呆。'},
+    {kind:'original',speaker:'周总理',text:'岸英牺牲了。'},
+    {kind:'narration',speaker:'',text:'老友离去，晚辈牺牲。'},
+    {kind:'narration',speaker:'',text:'毛主席：没有原画标记时即使有冒号也属于旁白或引用'}
+  ]);
+  const {extractNarrationChunks}=require('../electron/tts-service.cjs');
+  assert.deepEqual(extractNarrationChunks(script),[
+    '这段看似斗嘴的对话，其实藏着周总理最让人心疼的一面。',
+    '老友离去，晚辈牺牲。',
+    '毛主席：没有原画标记时即使有冒号也属于旁白或引用'
+  ]);
+  const {parseScriptSummary}=await import('../src/script-format.mjs');
+  const summary=parseScriptSummary(script);
+  assert.equal(summary.originalQuotes,4);
+  assert.equal(summary.narrationBlocks,3);
+});
+test('Traditional Chinese ASR transcripts match Simplified narration and 【原画】 dialogue',()=>{
+  const p=engine.freshProject();
+  p.source={path:path.resolve('source.mp4'),duration:900,hasAudio:true};
+  p.voice={path:path.resolve('voice.wav'),duration:4};
+  p.script={path:path.resolve('script.txt'),text:'【原画】\n周总理：我今天发烧的事儿，不要跟任何人讲啊。\n警卫员：我已经汇报给毛主席了。\n这段看似斗嘴的对话，其实藏着周总理最让人心疼的一面。'};
+  p.analysis={
+    source:{...p.source,segments:[
+      {start:817.44,end:819.78,text:'我今天發燒的事'},
+      {start:819.78,end:821.28,text:'不要跟任何人講'},
+      {start:824.58,end:826.36,text:'我已經匯報給毛主席了'}
+    ]},
+    voice:{...p.voice,segments:[
+      {start:0,end:2,text:'這段看似鬥嘴的對話'},
+      {start:2,end:4,text:'其實藏著周總理最讓人心疼的一面'}
+    ]}
+  };
+  p.matches=narration.alignNarration(p.analysis.voice,p.script);
+  assert.ok(p.matches.some(m=>m.scriptAligned),'Traditional voice ASR should align to Simplified script');
+  p.matches=p.matches.map((m,i)=>({...m,confirmed:true,selected:0,candidates:[{start:10+i*10,end:12+i*10}]}));
+  p.clips=p.matches.map(m=>({id:m.id,start:m.candidates[0].start,end:m.candidates[0].end,label:m.scriptText,matchId:m.id}));
+  const restored=restoreDialogue(p);
+  assert.equal(restored.inserted,2);
+  assert.equal(restored.skipped,0);
+  assert.deepEqual(restored.project.clips.slice(0,2).map(c=>c.audioRole),['original','original']);
+});
 test('restoring source dialogue inserts at script boundaries, retains edits and never duplicates on repeat',async()=>{
   const p=fixture(),r=restoreDialogue(p);assert.equal(r.inserted,1);assert.equal(r.skipped,0);
   assert.deepEqual(r.project.clips.map(c=>c.audioRole||c.id),['a','original','b']);assert.equal(r.project.settings.audio,'story');

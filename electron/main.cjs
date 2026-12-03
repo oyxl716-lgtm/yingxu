@@ -28,6 +28,27 @@ const scriptsDir=()=>path.join(app.getPath('userData'),'scripts');
 const analysisCache=()=>path.join(app.getPath('userData'),'analysis');
 const modelsDir=()=>path.join(app.getPath('userData'),'models');
 const bundledModelsDir=()=>process.resourcesPath?path.join(process.resourcesPath,'models'):path.join(__dirname,'../build-resources/models');
+let cachedAppStorageDir;
+function resolveAppStorageDir(){
+  if(cachedAppStorageDir)return cachedAppStorageDir;
+  const base=process.env.YINGXU_APP_DIR
+    ?path.resolve(process.env.YINGXU_APP_DIR)
+    :(app.isPackaged?path.dirname(app.getPath('exe')):path.resolve(__dirname,'..'));
+  try{
+    fsSync.mkdirSync(path.join(base,'exports'),{recursive:true});
+    fsSync.mkdirSync(path.join(base,'projects'),{recursive:true});
+    const probe=path.join(base,'exports',`.yingxu-write-${process.pid}`);
+    fsSync.writeFileSync(probe,'');
+    fsSync.unlinkSync(probe);
+    cachedAppStorageDir=base;
+    return base;
+  }catch{
+    cachedAppStorageDir=app.getPath('userData');
+    return cachedAppStorageDir;
+  }
+}
+const exportsDir=()=>path.join(resolveAppStorageDir(),'exports');
+const projectsDir=()=>path.join(resolveAppStorageDir(),'projects');
 const tryFindFfmpeg=()=>{try{return engine.findTool('ffmpeg');}catch{return '';}};
 const UPDATE_REPO='https://github.com/oyxl716-lgtm/yingxu/releases';
 let updateState={status:'idle',currentVersion:app.getVersion(),latestVersion:'',progress:0,message:'',releaseUrl:UPDATE_REPO,manualOnly:false};
@@ -105,7 +126,10 @@ function mergeLiveSnapshot(p){
     matches:s.matches||p.matches,
     clips:s.clips?.length?s.clips:p.clips,
     agentMessages:s.agentMessages?.length?s.agentMessages:p.agentMessages,
+    backgroundNotes:s.backgroundNotes||p.backgroundNotes,
     dialogueReport:s.dialogueReport||p.dialogueReport,
+    exports:s.exports?.length?s.exports:p.exports,
+    lastExport:s.lastExport||p.lastExport,
     settings:s.settings||p.settings,
   });
 }
@@ -137,7 +161,7 @@ async function toolTask(label,fn,{projectId='',projectName='',projectPath=null}=
     projectSnapshots.set(clean.id,{project:clean,path:entry.path,updatedAt:savedAtMs});
     if(entry.path){
       await writeProjectFileSerialized(clean,entry.path).catch(()=>{});
-      await remember(entry.path,clean.name,clean.id).catch(()=>{});
+      await remember(entry.path,clean.name,clean.id,{exportPath:clean.lastExport?.path,exportName:clean.lastExport?.name}).catch(()=>{});
     }
     if(emitPatch&&win&&!win.isDestroyed()){
       win.webContents.send('yingxu:project-patch',await hydrate(clean));
@@ -168,9 +192,9 @@ async function toolTask(label,fn,{projectId='',projectName='',projectPath=null}=
 const mediaPaths=new Map();
 const cache=()=>path.join(app.getPath('userData'),'thumbnails');
 let recentStore;
-const recent=()=>recentStore??=recentProjects(app.getPath('userData'));
-const remember=async(file,name,projectId='')=>{
-  await recent().remember(file,name,projectId);
+const recent=()=>recentStore??=recentProjects(app.getPath('userData'),{projectsDir:projectsDir()});
+const remember=async(file,name,projectId='',extra={})=>{
+  await recent().remember(file,name,projectId,extra);
   await fs.writeFile(path.join(app.getPath('userData'),'last-project.json'),JSON.stringify({path:file}));
 };
 function mediaUrl(file){const key=crypto.createHash('sha256').update(file).digest('hex');mediaPaths.set(key,file);return `yingxu-media://local/${key}`;}
@@ -272,6 +296,36 @@ async function hydrate(project,{signal}={}){
     }
   }
   if(p.analysis?.voice&&p.voice&&p.analysis.voice.fingerprint!==await automation.fingerprint(p.voice.path)){p.analysis.voice=null;delete p.matches;}
+  const hydrateExportItem=async item=>{
+    if(!item?.path)return null;
+    try{
+      const stat=await fs.stat(item.path);
+      if(!stat.isFile())return {...item,available:false};
+      const probed=await engine.probe(item.path).catch(()=>null);
+      let posterUrl='';
+      if(probed){
+        try{posterUrl=mediaUrl(await engine.poster(probed,Math.min(0.5,Math.max(0,(probed.duration||0)*0.1)),cache(),signal));}catch{}
+      }
+      return {
+        ...item,
+        duration:probed?.duration||item.duration||0,
+        width:probed?.width||item.width||0,
+        height:probed?.height||item.height||0,
+        size:stat.size,
+        available:true,
+        url:mediaUrl(item.path),
+        ...(posterUrl?{posterUrl}:{}),
+      };
+    }catch{
+      return {...item,available:false};
+    }
+  };
+  if(Array.isArray(p.exports)&&p.exports.length){
+    p.exports=(await Promise.all(p.exports.map(hydrateExportItem))).filter(Boolean);
+    p.lastExport=p.exports.find(e=>e.available)||p.exports[0];
+  }else if(p.lastExport){
+    p.lastExport=await hydrateExportItem(p.lastExport);
+  }
   return p;
 }
 const calls={
@@ -324,7 +378,8 @@ const calls={
       if(!a||a.fingerprint!==await automation.fingerprint(src.path))throw new Error('原片素材已变化，请重新识别原片和配音。');
     }
     const {virtualProject,isMulti}=virtualizeProject(p);
-    const rows=automation.matchProject(virtualProject);
+    const voiceEnvelope=await automation.loadVoiceEnvelope(virtualProject);
+    const rows=automation.matchProject(virtualProject,voiceEnvelope);
     if(!isMulti)return rows;
     return rows.map(r=>({
       ...r,
@@ -380,11 +435,11 @@ const calls={
       result.project=await hydrate(result.project,{signal:task.signal});
       if(task.signal.aborted)throw new Error('已取消任务');
       const existingPath=runningTasks.get(result.project.id)?.path;
-      const recovery=path.join(app.getPath('userData'),'recovery');await fs.mkdir(recovery,{recursive:true});
-      result.recoveryPath=existingPath||path.join(recovery,`自动匹配-${Date.now()}.yingxu`);
+      const outProjects=projectsDir();await fs.mkdir(outProjects,{recursive:true});
+      result.recoveryPath=existingPath||path.join(outProjects,`自动匹配-${Date.now()}.yingxu`);
       task.bindPath(result.recoveryPath);
       await writeProjectFileSerialized(result.project,result.recoveryPath);
-      await remember(result.recoveryPath,result.project.name,result.project.id);
+      await remember(result.recoveryPath,result.project.name,result.project.id,{exportPath:result.project.lastExport?.path,exportName:result.project.lastExport?.name});
       await task.syncProject(result.project,{emitPatch:false});
       return result;
     },{projectId:p.id,projectName:p.name});
@@ -487,18 +542,24 @@ const calls={
       p.script={path:outFile,name:p.script?.name||`${p.source?path.parse(p.source.name).name:'创作'}-文案.txt`,text:cleanUnsaved};
     }
     if(!p.source&&!p.voice&&!p.script&&!p.clips.length&&!p.agentMessages?.length)return {archived:false};
-    let target=existingPath||runningTasks.get(p.id)?.path||taskStates.get(p.id)?.path||'';
+    let target=existingPath||runningTasks.get(p.id)?.path||taskStates.get(p.id)?.path||projectSnapshots.get(p.id)?.path||'';
     if(!target||typeof target!=='string'||!path.isAbsolute(target)||path.extname(target).toLowerCase()!=='.yingxu'){
-      const recovery=path.join(app.getPath('userData'),'recovery');await fs.mkdir(recovery,{recursive:true});
+      const outProjects=projectsDir();await fs.mkdir(outProjects,{recursive:true});
       const safeName=String(p.name||'未命名项目').replace(/[<>:"/\\|?*]/g,'_').slice(0,60)||'未命名项目';
-      target=path.join(recovery,`${safeName}-${Date.now()}.yingxu`);
+      target=path.join(outProjects,`${safeName}-${Date.now()}.yingxu`);
     }
     if(runningTasks.has(p.id))runningTasks.get(p.id).path=target;
     if(taskStates.has(p.id)){taskStates.get(p.id).path=target;publishTasksState();}
     projectSnapshots.set(p.id,{project:p,path:target,updatedAt:Date.now()});
     await writeProjectFileSerialized(p,target);
-    await remember(target,p.name,p.id);
+    await remember(target,p.name,p.id,{exportPath:p.lastExport?.path,exportName:p.lastExport?.name});
     return {archived:true,path:target};
+  },
+  async autoSaveAndClose(project,existingPath,unsavedScript=''){
+    try{await calls.archiveToRecent(project,existingPath,unsavedScript);}catch{}
+    dirty=false;closeApproved=true;
+    if(win&&!win.isDestroyed())win.close();
+    return true;
   },
   async exportScriptFile(text,suggestedName='解说文案.txt'){
     const clean=String(text||'').trim();
@@ -508,8 +569,9 @@ const calls={
     await fs.writeFile(r.filePath,clean,'utf8');
     return r.filePath;
   },
-  async generateAgentScript(project,{prompt,wordCount='',recognizeFirst=true,model='small',device='auto',modelName=''}={}){
+  async generateAgentScript(project,{prompt,wordCount='',recognizeFirst=true,model='small',device='auto',modelName='',backgroundNotes}={}){
     let p=engine.validateProject(project);
+    if(typeof backgroundNotes==='string')p.backgroundNotes=backgroundNotes.trim().slice(0,12000)||undefined;
     const sources=normalizeSourceListForProject(p);
     if(!sources.length)throw new Error('请先在左侧「灵感」页面上传或导入原片。');
     return toolTask('正在看片创作文案',async task=>{
@@ -525,6 +587,7 @@ const calls={
         sources,
         analysis:p.analysis?.source,
         analysesByPath:p.analysis?.sources,
+        backgroundNotes:p.backgroundNotes||'',
         config,
         writerConfig,
         userPrompt:prompt,
@@ -534,6 +597,7 @@ const calls={
         signal:task.signal,
         onProgress:ev=>task.onProgress({...ev,progress:recognizeFirst?0.22+(ev.progress||0)*0.78:(ev.progress||0)}),
       });
+      if(generated.sourceIndex)p.analysis={...p.analysis,sourceIndex:generated.sourceIndex};
       await fs.mkdir(scriptsDir(),{recursive:true});
       const outFile=path.join(scriptsDir(),`创作文案-${Date.now()}.txt`);
       await fs.writeFile(outFile,generated.text,'utf8');
@@ -542,8 +606,9 @@ const calls={
       return {text:generated.text,mode:generated.mode,project:await hydrate(p)};
     },{projectId:p.id,projectName:p.name});
   },
-  async indexAgentSource(project,{recognizeFirst=true,force=false,model='small',device='auto'}={}){
+  async indexAgentSource(project,{recognizeFirst=true,force=false,model='small',device='auto',backgroundNotes}={}){
     let p=engine.validateProject(project);
+    if(typeof backgroundNotes==='string')p.backgroundNotes=backgroundNotes.trim().slice(0,12000)||undefined;
     const sources=normalizeSourceListForProject(p);
     if(!sources.length)throw new Error('请先上传或导入原片。');
     return toolTask(sources.length>1?`正在为 ${sources.length} 个原片建立对话索引`:'正在为原片建立对话索引',async task=>{
@@ -560,6 +625,7 @@ const calls={
         sources,
         analysis:p.analysis?.source,
         analysesByPath:p.analysis?.sources,
+        backgroundNotes:p.backgroundNotes||'',
         config,
         cacheDir:analysisCache(),
         ffmpeg:engine.findTool('ffmpeg'),
@@ -572,8 +638,9 @@ const calls={
       return {sourceIndex,project:await hydrate(p)};
     },{projectId:p.id,projectName:p.name});
   },
-  async chatAgentScript(project,{messages=[],prompt='',wordCount='',modelTarget='chat',modelName=''}={}){
+  async chatAgentScript(project,{messages=[],prompt='',wordCount='',modelTarget='chat',modelName='',backgroundNotes}={}){
     let p=engine.validateProject(project);
+    if(typeof backgroundNotes==='string')p.backgroundNotes=backgroundNotes.trim().slice(0,12000)||undefined;
     const sources=normalizeSourceListForProject(p);
     if(!sources.length)throw new Error('请先上传或导入原片。');
     return toolTask('AI 正在基于原片索引回复',async task=>{
@@ -586,6 +653,7 @@ const calls={
         analysis:p.analysis?.source,
         analysesByPath:p.analysis?.sources,
         sourceIndex:p.analysis?.sourceIndex,
+        backgroundNotes:p.backgroundNotes||'',
         config,
         userPrompt:prompt,
         wordCount,
@@ -720,11 +788,11 @@ const calls={
       result.project=await hydrate(result.project,{signal:task.signal});
       if(task.signal.aborted)throw new Error('已取消任务');
       const existingPath=runningTasks.get(result.project.id)?.path;
-      const recovery=path.join(app.getPath('userData'),'recovery');await fs.mkdir(recovery,{recursive:true});
-      result.recoveryPath=existingPath||path.join(recovery,`自动匹配-${Date.now()}.yingxu`);
+      const outProjects=projectsDir();await fs.mkdir(outProjects,{recursive:true});
+      result.recoveryPath=existingPath||path.join(outProjects,`自动匹配-${Date.now()}.yingxu`);
       task.bindPath(result.recoveryPath);
       await writeProjectFileSerialized(result.project,result.recoveryPath);
-      await remember(result.recoveryPath,result.project.name,result.project.id);
+      await remember(result.recoveryPath,result.project.name,result.project.id,{exportPath:result.project.lastExport?.path,exportName:result.project.lastExport?.name});
       await task.syncProject(result.project,{emitPatch:false});
       return result;
     },{projectId:p.id,projectName:p.name});
@@ -749,7 +817,7 @@ const calls={
     }),{projectId:p.id,projectName:p.name});
   },
   async finishClose(){dirty=false;closeApproved=true;win.close();return true;},
-  async environment(){let available=true;try{engine.findTool('ffmpeg');engine.findTool('ffprobe');}catch{available=false;}return{ffmpeg:available,version:app.getVersion(),projectDir:app.getPath('documents')};},
+  async environment(){let available=true;try{engine.findTool('ffmpeg');engine.findTool('ffprobe');}catch{available=false;}return{ffmpeg:available,version:app.getVersion(),projectDir:projectsDir(),exportDir:exportsDir()};},
   async bootstrap(){
     return {project:engine.freshProject(),path:null};
   },
@@ -790,7 +858,7 @@ const calls={
     if(runningTasks.has(rawProject.id))runningTasks.get(rawProject.id).path=item.path;
     if(taskStates.has(rawProject.id)){taskStates.get(rawProject.id).path=item.path;publishTasksState();}
     const project=await hydrate(rawProject);
-    await remember(item.path,project.name,project.id);
+    await remember(item.path,project.name,project.id,{exportPath:project.lastExport?.path,exportName:project.lastExport?.name});
     return {project,path:item.path,task:taskStates.get(project.id)||null};
   },
   async importFolder(){const r=await dialog.showOpenDialog(win,{title:'选择原片、文案和配音所在的文件夹',properties:['openDirectory']});return r.canceled?null:hydrate(await engine.importFolder(r.filePaths[0]));},
@@ -889,25 +957,49 @@ const calls={
   },
   async save(project,file){
     const p=engine.validateProject(project);
-    if(!file){const r=await dialog.showSaveDialog(win,{title:'保存映序项目',defaultPath:path.join(app.getPath('documents'),p.name.replace(/[<>:"/\\|?*]/g,'_')+'.yingxu'),filters:[{name:'映序项目',extensions:['yingxu']}]});if(r.canceled)return null;file=r.filePath;}
+    if(!file){await fs.mkdir(projectsDir(),{recursive:true});const r=await dialog.showSaveDialog(win,{title:'保存映序项目',defaultPath:path.join(projectsDir(),p.name.replace(/[<>:"/\\|?*]/g,'_')+'.yingxu'),filters:[{name:'映序项目',extensions:['yingxu']}]});if(r.canceled)return null;file=r.filePath;}
     if(!path.isAbsolute(file)||path.extname(file)!=='.yingxu')throw new Error('请选择 .yingxu 项目文件。');
     const result=await writeProjectFileSerialized(p,file);
     if(runningTasks.has(p.id))runningTasks.get(p.id).path=file;
     if(taskStates.has(p.id)){taskStates.get(p.id).path=file;publishTasksState();}
     projectSnapshots.set(p.id,{project:p,path:file,updatedAt:Date.now()});
-    await remember(file,p.name,p.id);dirty=false;return result;
+    await remember(file,p.name,p.id,{exportPath:p.lastExport?.path,exportName:p.lastExport?.name});dirty=false;return result;
   },
-  async open(){const r=await dialog.showOpenDialog(win,{title:'打开映序项目',properties:['openFile'],filters:[{name:'映序项目',extensions:['yingxu']}]});if(r.canceled)return null;const file=r.filePaths[0];const project=await hydrate(await engine.loadProject(file));await remember(file,project.name,project.id);return {project,path:file,task:taskStates.get(project.id)||null};},
-  async export(project){
+  async open(){const r=await dialog.showOpenDialog(win,{title:'打开映序项目',properties:['openFile'],filters:[{name:'映序项目',extensions:['yingxu']}]});if(r.canceled)return null;const file=r.filePaths[0];const project=await hydrate(await engine.loadProject(file));await remember(file,project.name,project.id,{exportPath:project.lastExport?.path,exportName:project.lastExport?.name});return {project,path:file,task:taskStates.get(project.id)||null};},
+  async export(project,existingPath=''){
     if(exportController||toolController)throw new Error('已有任务正在运行。');
     const p=engine.validateProject(project);
     if(!p.clips.length)throw new Error('请先添加画面片段。');
-    const r=await dialog.showSaveDialog(win,{title:'导出试剪视频',defaultPath:path.join(app.getPath('videos'),p.name.replace(/[<>:"/\\|?*]/g,'_')+'_试剪.mp4'),filters:[{name:'MP4 视频',extensions:['mp4']}]});
-    if(r.canceled)return null;
-    const output=r.filePath;
-    if(projectSources(p).some(s=>path.resolve(output).toLowerCase()===path.resolve(s.path).toLowerCase()))throw new Error('请使用其他文件名，不能覆盖原片。');
+    const outDir=exportsDir();
+    await fs.mkdir(outDir,{recursive:true});
+    const safeName=String(p.name||'成片').replace(/[<>:"/\\|?*]/g,'_').trim().slice(0,60)||'成片';
+    const d=new Date();
+    const stamp=`${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}_${String(d.getHours()).padStart(2,'0')}${String(d.getMinutes()).padStart(2,'0')}${String(d.getSeconds()).padStart(2,'0')}`;
+    let output=path.join(outDir,`${safeName}_${stamp}.mp4`);
+    let suffix=2;
+    while(fsSync.existsSync(output)||projectSources(p).some(s=>path.resolve(output).toLowerCase()===path.resolve(s.path).toLowerCase())){
+      output=path.join(outDir,`${safeName}_${stamp}_${suffix++}.mp4`);
+    }
     exportController=new AbortController();
-    try{return await engine.exportVideo(p,output,{signal:exportController.signal,onProgress:data=>{if(!win.isDestroyed())win.webContents.send('yingxu:progress',data);}});}finally{exportController=null;}
+    try{
+      const exported=await engine.exportVideo(p,output,{signal:exportController.signal,onProgress:data=>{if(!win.isDestroyed())win.webContents.send('yingxu:progress',data);}});
+      const stat=await fs.stat(output).catch(()=>null);
+      const exportEntry={
+        path:output,
+        name:path.basename(output),
+        duration:exported.duration,
+        width:exported.width,
+        height:exported.height,
+        size:stat?.size||0,
+        exportedAt:new Date().toISOString(),
+      };
+      p.lastExport=exportEntry;
+      p.exports=[exportEntry,...(p.exports||[]).filter(e=>!samePath(e.path,output))].slice(0,10);
+      const saved=await calls.archiveToRecent(p,existingPath);
+      dirty=false;
+      const hydrated=await hydrate(p);
+      return {...exported,project:hydrated,projectPath:saved?.path||existingPath||''};
+    }finally{exportController=null;}
   },
   async cancelExport(){exportController?.abort();return true;},
   async reveal(file){if(typeof file!=='string'||!path.isAbsolute(file))throw new Error('路径无效。');shell.showItemInFolder(file);},
@@ -998,9 +1090,11 @@ async function createWindow(){
     if(exportController){const result=dialog.showMessageBoxSync(win,{type:'question',buttons:['继续导出','取消导出并退出'],defaultId:0,cancelId:0,message:'视频正在导出，是否退出？'});if(result===0){event.preventDefault();return;}exportController.abort();}
     if(dirty){
       event.preventDefault();
-      const result=dialog.showMessageBoxSync(win,{type:'question',buttons:['返回编辑','保存后退出','不保存退出'],defaultId:0,cancelId:0,message:'当前项目有未保存的修改。',detail:'保存项目后，可以继续调整片段和画布设置。'});
-      if(result===2){closeApproved=true;win.close();}
-      else if(result===1)win.webContents.send('yingxu:command','saveAndClose');
+      dirty=false;
+      const timer=setTimeout(()=>{if(win&&!win.isDestroyed()){closeApproved=true;win.close();}},1800);
+      win.webContents.once('destroyed',()=>clearTimeout(timer));
+      win.webContents.send('yingxu:command','autoSaveAndClose');
+      return;
     }
   });
 }

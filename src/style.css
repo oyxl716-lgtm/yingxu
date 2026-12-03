@@ -3983,6 +3983,64 @@ kbd {
   color: #ff8e8e;
 }
 
+.compact-btn.has-notes {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.inline-ov-btn {
+  padding: 0 4px;
+  font-size: 11px;
+  color: var(--accent);
+}
+
+.agent-bg-notes textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 48px;
+  max-height: 110px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.agent-bg-notes textarea:focus {
+  outline: none;
+  border-color: var(--accent-border);
+}
+
+.agent-overview-drawer {
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background: rgba(12, 16, 22, 0.65);
+  padding: 9px 11px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.agent-overview-drawer .overview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 11.5px;
+  color: var(--accent);
+}
+
+.agent-overview-drawer pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
 .agent-source-meta {
   display: flex;
   align-items: center;

@@ -183,6 +183,32 @@ test('concurrent supports 4 parallel lanes and automation.chat retries transient
   });
   assert.equal(reply,'ok');
   assert.equal(tries,3);
+
+  let streamTries=0;
+  const fallbackReply=await automation.chat({baseUrl:'https://example.invalid/v1',model:'test-model'},[{role:'user',content:'hi'}],{
+    stream:true,
+    firstByteTimeoutMs:80,
+    streamIdleTimeoutMs:80,
+    fetchImpl:async(_url,init)=>{
+      streamTries++;
+      const body=JSON.parse(init.body);
+      if(body.stream){
+        const stream=new ReadableStream({
+          start(controller){
+            const enc=new TextEncoder();
+            const t=setInterval(()=>{
+              try{controller.enqueue(enc.encode(': keepalive\n\n'));}catch{clearInterval(t);}
+            },20);
+            init.signal?.addEventListener('abort',()=>{clearInterval(t);try{controller.close();}catch{}},{once:true});
+          },
+        });
+        return {ok:true,headers:{get:()=>'text/event-stream'},body:stream};
+      }
+      return {ok:true,headers:{get:()=>'application/json'},json:async()=>({choices:[{message:{content:'non-stream-ok'}}]})};
+    },
+  });
+  assert.equal(fallbackReply,'non-stream-ok');
+  assert.equal(streamTries,2,'keepalive-only SSE stream must time out and recover via non-stream retry');
 });
 
 test('stabilizeMatches prevents mid-sentence jumps, deduplicates repeats, and avoids reserved 原画 intervals',()=>{
@@ -219,6 +245,75 @@ test('stabilizeMatches prevents mid-sentence jumps, deduplicates repeats, and av
   assert.equal(rows[1].candidates[rows[1].selected].start,22);
   assert.ok(rows[2].candidates[rows[2].selected].start>=25,'should advance past [20, 25]');
   assert.equal(rows[3].candidates[rows[3].selected].start,142,'should choose candidate avoiding reserved 原画');
+
+  const semanticRows=[
+    {text:'推开门一看，',scriptText:'推开门一看，周总理倒在地板上。',voiceStart:0,voiceEnd:1.5,selected:0,review:{index:0},candidates:[{start:50,end:51.5,method:'semantic'}]},
+    {text:'周总理倒在地板上。',scriptText:'推开门一看，周总理倒在地板上。',voiceStart:1.5,voiceEnd:4,selected:0,review:{index:0},candidates:[{start:55,end:57.5,method:'semantic'}]},
+    {text:'紧接着警卫员冲过去。',scriptText:'紧接着警卫员冲过去。',voiceStart:4,voiceEnd:6,selected:0,review:{index:0},candidates:[{start:119,end:121,method:'semantic'}]},
+  ];
+  stabilizeMatches(project,semanticRows,scenes,reserved);
+  assert.equal(semanticRows[1].candidates[0].start,55,'should keep vision-reviewed forward action cut in same sentence');
+  assert.ok(semanticRows[2].candidates[0].end<=120,'should pull pre-dialogue shot just before reserved interval instead of jumping past it');
+
+  // Regression: semantic shots must never slide across a scene cut into an unrelated future shot (e.g. from opera into rain).
+  const operaScenes=[
+    {id:10,start:195,end:209.5},
+    {id:11,start:209.6,end:225},
+  ];
+  const operaRows=[
+    {text:'这边高志航和弟兄们还在台下看戏，',scriptText:'这边高志航和弟兄们还在台下看戏，',voiceStart:0,voiceEnd:3,selected:0,review:{index:0},candidates:[{start:206,end:209,method:'semantic'}]},
+  ];
+  stabilizeMatches(project,operaRows,operaScenes,[{start:200,end:209.1}]);
+  assert.ok(operaRows[0].candidates[0].start<209.5,'semantic shot must stay inside original opera scene instead of sliding past scene cut into next unrelated scene');
+
+  // Same-scene conflict must advance forward after prevCand.end rather than sliding backward into an earlier hole.
+  const darkRoomScenes=[{id:20,start:0,end:60}];
+  const darkRoomRows=[
+    {text:'第一句开始了。',scriptText:'第一句开始了。',voiceStart:0,voiceEnd:2,selected:0,review:{index:0},candidates:[{start:12,end:14,method:'semantic'}]},
+    {text:'第二句推进。',scriptText:'第二句推进。',voiceStart:2,voiceEnd:4,selected:0,review:{index:0},candidates:[{start:25,end:27,method:'semantic'}]},
+    {text:'第三句继续。',scriptText:'第三句继续。',voiceStart:4,voiceEnd:6,selected:0,review:{index:0},candidates:[{start:12,end:14,method:'semantic'}]},
+  ];
+  stabilizeMatches(project,darkRoomRows,darkRoomScenes,[]);
+  assert.ok(darkRoomRows[2].candidates[0].start>=27,'same-scene follow-up should stay ahead of prevCand.end');
+
+  // Rejected (review.index === -1) prev clip in same sentence must never overwrite verified follow-up clips.
+  const mixedRows=[
+    {text:'为了搅黄外交，',scriptText:'为了搅黄外交，暗杀小队来了。',voiceStart:0,voiceEnd:2,selected:0,review:{index:-1},candidates:[{start:280,end:282,method:'semantic'}]},
+    {text:'暗杀小队来了。',scriptText:'为了搅黄外交，暗杀小队来了。',voiceStart:2,voiceEnd:5,selected:0,review:{index:0},candidates:[{start:58,end:61,method:'semantic'}]},
+  ];
+  stabilizeMatches(project,mixedRows,[{id:30,start:50,end:70},{id:31,start:275,end:290}],[]);
+  assert.equal(mixedRows[1].candidates[0].start,58,'verified shot should not be pulled onto rejected prev timestamp');
+});
+
+test('hasSubjectSubstituteContradiction flags assassin dialogue substitutes on diplomatic clauses without rejecting genuine plot sentences',()=>{
+  const {hasSubjectSubstituteContradiction,sentenceForClause}=require('../electron/event-planner.cjs');
+  const paragraph='1955年，周恩来远赴印尼参加万隆亚非会议，可这趟奔着和平去的外交之行，从一开始就不太平。为了搅黄新中国的外交破局，蒋介石那边暗中凑了一支二十八人的暗杀小队，专门冲着周恩来而来。';
+  assert.equal(hasSubjectSubstituteContradiction(sentenceForClause(paragraph,'1955年，'),'开场镜头展示暗杀小队聚集商讨'),true);
+  assert.equal(hasSubjectSubstituteContradiction(sentenceForClause(paragraph,'周恩来远赴印尼参加万隆亚非会议，'),'对应台词讨论刺杀细节及周恩来'),true);
+  assert.equal(hasSubjectSubstituteContradiction(sentenceForClause(paragraph,'可这趟奔着和平去的外交之行，'),'暗杀小队策划开幕式行动'),true);
+  assert.equal(hasSubjectSubstituteContradiction(sentenceForClause(paragraph,'为了搅黄新中国的外交破局，'),'镜头1中杀手对话谈论暗杀与枪法'),false);
+  assert.equal(hasSubjectSubstituteContradiction(sentenceForClause(paragraph,'专门冲着周恩来而来。'),'镜头3至4中商议武器检查与深夜运走'),false);
+});
+
+test('loadWriterChapters loads matching cached chapter visual facts',async()=>{
+  const fs=require('node:fs/promises'),path=require('node:path'),os=require('node:os');
+  const {loadWriterChapters}=require('../electron/event-planner.cjs');
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'yx-writer-ch-'));
+  try{
+    await fs.writeFile(path.join(dir,'writer-source-index-aaa.json'),JSON.stringify({
+      version:3,
+      fingerprint:'fp-123',
+      chapters:[
+        {start:10,end:100,label:'00:10 - 01:40',summary:'机场跑道与飞行员整队'},
+        {start:1040,end:1190,label:'17:20 - 19:50',summary:'戏台京剧演出及天上敌机盘旋'},
+      ],
+    }));
+    const chapters=await loadWriterChapters(dir,'fp-123',50);
+    assert.equal(chapters.length,2);
+    assert.equal(chapters[1].start,1090);
+    assert.equal(chapters[1].end,1240);
+    assert.ok(chapters[1].summary.includes('天上敌机盘旋'));
+  }finally{await fs.rm(dir,{recursive:true,force:true});}
 });
 
 test('scriptWriter formats placeholders, cleans fences, and handles OpenAI frames flow',async()=>{
@@ -437,20 +532,53 @@ test('multi-video indexSources caches per video, builds unified prompt, and maps
         config,
         cacheDir:dir,
         workerImpl:async({output})=>{await fs.writeFile(output,Buffer.from([0xff,0xd8,0xff,0xd9]));},
-        chatImpl:async()=>{calls++;return '第21集秘密会面。';},
+        chatImpl:async(_cfg,msgs)=>{
+          calls++;
+          const txt=typeof msgs[0].content==='string'?msgs[0].content:msgs[0].content[0].text;
+          return txt.includes('高能爆点')?'一、【人物角色与关系表】\n主角准备跨集行动。\n四、【高能爆点】\n[00:20] 秘密会面': '第21集秘密会面。';
+        },
       });
       assert.equal(idx2.sources.length,2);
       assert.equal(idx2.chapters.length,2);
       assert.equal(idx2.chapters[0].sourcePath,src1.path);
       assert.equal(idx2.chapters[1].sourcePath,src2.path);
-      assert.equal(calls,2,'reuses cached index for src1 and only indexes src2');
+      assert.ok(idx2.overview.includes('人物角色与关系表'));
+      assert.equal(calls,3,'reuses cached index for src1, indexes src2, and synthesizes multi-video overview');
 
-      const sys=buildChatSystemPrompt({sources:[src1,src2],analysesByPath:[a1,a2],sourceIndex:idx2,latestUserMessage:'总结两集'});
+      const sys=buildChatSystemPrompt({sources:[src1,src2],analysesByPath:[a1,a2],sourceIndex:idx2,backgroundNotes:'第一集牢房审讯',latestUserMessage:'总结两集'});
       assert.ok(sys.includes('共 2 个视频'));
+      assert.ok(sys.includes('第一集牢房审讯'));
+      assert.ok(sys.includes('高能爆点'));
       assert.ok(sys.includes('ep20'));
       assert.ok(sys.includes('ep21'));
       assert.ok(sys.includes('第一集准备行动'));
       assert.ok(sys.includes('第二集秘密会面'));
+
+      // Multi-chapter episode (300s -> 17 samples -> 2 batches) generates overview + validates backgroundNotes.
+      const epLong={path:path.join(dir,'ep-long.mp4'),name:'ep-long.mp4',duration:300,size:2048,hasAudio:true};
+      const epPrompts=[];
+      const longIdx=await indexSource({
+        source:epLong,
+        analysis:{segments:[{start:20,end:25,text:'你把实话招出来吧。'}]},
+        backgroundNotes:'周恩来在监狱审讯犯人',
+        config,
+        cacheDir:dir,
+        workerImpl:async({output})=>{await fs.writeFile(output,Buffer.from([0xff,0xd8,0xff,0xd9]));},
+        chatImpl:async(_cfg,msgs)=>{
+          const text=typeof msgs[0].content==='string'?msgs[0].content:msgs[0].content[0].text;
+          epPrompts.push(text);
+          return text.includes('人物角色与关系表')?'一、【人物角色与关系表】周恩来审讯犯人\n三、【真实场景切换清单】[00:20] 监狱牢房':'1. 场景地点：监狱牢房铁窗内（非医院）。';
+        },
+      });
+      assert.equal(longIdx.chapters.length,2);
+      assert.ok(longIdx.overview.includes('监狱牢房'));
+      assert.ok(epPrompts.some(t=>t.includes('严禁写成“医院”')&&t.includes('周恩来在监狱审讯犯人')));
+      const proj=engine.freshProject();
+      proj.source=epLong;proj.sources=[epLong];proj.backgroundNotes='周恩来在监狱审讯犯人';
+      proj.analysis={source:null,voice:null,sourceIndex:longIdx};
+      const validatedProj=engine.validateProject(proj);
+      assert.equal(validatedProj.backgroundNotes,'周恩来在监狱审讯犯人');
+      assert.ok(validatedProj.analysis.sourceIndex.overview.includes('监狱牢房'));
 
       const p=engine.freshProject();
       p.sources=[src1,src2];p.source=src1;

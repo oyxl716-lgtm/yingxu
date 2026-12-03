@@ -29,6 +29,9 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
   const [selectedModelName,setSelectedModelName]=useState(()=>{try{return localStorage.getItem('yingxu.chatModel')||'';}catch{return '';}});
   const [modelMenuOpen,setModelMenuOpen]=useState(false);
   const [scriptText,setScriptText]=useState(project?.script?.text||'');
+  const [backgroundNotes,setBackgroundNotes]=useState(project?.backgroundNotes||'');
+  const [showBgBox,setShowBgBox]=useState(Boolean(project?.backgroundNotes));
+  const [showOverview,setShowOverview]=useState(false);
   const [recognizeFirst,setRecognizeFirst]=useState(true);
   const [ttsState,setTtsState]=useState({selectedPresetId:'',presets:[],speed:1,volume:1,inferMode:'快速推理',health:{running:false}});
   const [useExistingVoice,setUseExistingVoice]=useState(false);
@@ -92,12 +95,16 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
     }
   },[modelOptions,selectedModelName]);
   useEffect(()=>{const next=project?.script?.text||'';setScriptText(next);onDraftChange?.(next);setUseExistingVoice(false);},[project?.id,project?.script?.text]);
+  useEffect(()=>{const nextBg=project?.backgroundNotes||'';setBackgroundNotes(nextBg);if(nextBg)setShowBgBox(true);setShowOverview(false);},[project?.id,project?.backgroundNotes]);
   useEffect(()=>{setMessages(Array.isArray(project?.agentMessages)?project.agentMessages:[]);},[project?.id,project?.agentMessages]);
   useEffect(()=>{chatEndRef.current?.scrollIntoView({behavior:'smooth'});},[messages.length]);
   useEffect(()=>{
     if(resetSeq===lastResetSeqRef.current)return;
     lastResetSeqRef.current=resetSeq;
     setScriptText('');
+    setBackgroundNotes('');
+    setShowBgBox(false);
+    setShowOverview(false);
     setMessages([]);
     setChatInput('');
     onDraftChange?.('');
@@ -158,12 +165,13 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
       const res=await runTool(sources.length>1?`正在为 ${sources.length} 个原片建立对话索引`:'正在为原片建立对话索引',()=>api('indexAgentSource',project,{
         recognizeFirst,
         force,
+        backgroundNotes,
       }));
       if(res?.project){
         onProjectChange(res.project);
         const c=res.sourceIndex?.chapters?.length||0;
         const d=res.project?.analysis?.source?.segments?.length||0;
-        notify(res.sourceIndex?.fromCache?`已加载缓存索引（${sources.length} 个视频 · ${c} 段剧情 · ${d} 句对白），可直接对话创作`:`原片索引完成（${res.sourceIndex?.sources?.length||sources.length} 个视频 · ${c} 段剧情 · ${d} 句对白），现在可以在对话框中创作了`);
+        notify(res.sourceIndex?.fromCache?`已加载缓存索引（${sources.length} 个视频 · ${c} 段剧情 · ${d} 句对白${res.sourceIndex?.overview?' · 含总览与爆点':''}），可直接对话创作`:`原片索引完成（${res.sourceIndex?.sources?.length||sources.length} 个视频 · ${c} 段剧情 · ${d} 句对白${res.sourceIndex?.overview?' · 含人物/主线/爆点总览':''}），现在可以在对话框中创作了`);
       }
     }catch{}
   };
@@ -179,6 +187,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
         wordCount:resolvedWordCount,
         recognizeFirst,
         modelName:chosenModel,
+        backgroundNotes,
       }));
       if(res?.project){
         onProjectChange(res.project);
@@ -209,6 +218,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
         prompt:'',
         wordCount:'',
         modelName:chosenModel,
+        backgroundNotes,
       }),launchedId);
       if(res?.project){
         onProjectChange(res.project);
@@ -403,11 +413,13 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
               </div>
               {agentMode==='chat'&&<div className={`inline-index-pill ${allSourcesIndexed?'is-ready':''}`}>
                 <Database size={13}/>
-                <span>{allSourcesIndexed?`已索引 ${sources.length>1?`${indexedCount}/${sources.length} 个视频 · `:''}${chaptersCount} 段 · ${dialogueCount} 句对白`:indexedCount>0?`已索引 ${indexedCount}/${sources.length} 个视频（新增视频待索引）`:dialogueCount>0?`已识别 ${dialogueCount} 句对白（待建画面索引）`:'未建立原片索引'}</span>
-                <InfoTip place="bottom" text={allSourcesIndexed?'同片索引已缓存复用，在下方直接对话无需重新看片。':'支持上传多个视频并依次建立完整剧情与对白索引；新增视频时会保留已缓存索引。'}/>
+                <span>{allSourcesIndexed?`已索引 ${sources.length>1?`${indexedCount}/${sources.length} 个视频 · `:''}${chaptersCount} 段 · ${dialogueCount} 句对白${project?.analysis?.sourceIndex?.overview?' · 含总览':''}`:indexedCount>0?`已索引 ${indexedCount}/${sources.length} 个视频（新增视频待索引）`:dialogueCount>0?`已识别 ${dialogueCount} 句对白（待建画面索引）`:'未建立原片索引'}</span>
+                {project?.analysis?.sourceIndex?.overview&&<button type="button" className="text-button inline-ov-btn" onClick={()=>setShowOverview(v=>!v)}>{showOverview?'收起总览':'查看总览'}</button>}
+                <InfoTip place="bottom" text={allSourcesIndexed?'索引已包含人物关系表、因果故事主线、真实场景清单与高能爆点候选，以及逐段实景和对白时间轴。':'支持上传多个视频并依次建立完整实景、人物关系、故事线与爆点索引；新增视频时会保留已缓存索引。'}/>
               </div>}
             </div>
             <div className="agent-source-actions">
+              <button type="button" className={`button secondary compact-btn ${backgroundNotes.trim()?'has-notes':''}`} onClick={()=>setShowBgBox(v=>!v)} disabled={disabled} title="可选补充人物名单、身份关系或前情提要，帮助看片与索引更精准识别人名与场景">人物/背景{backgroundNotes.trim()?' · 已填':''}</button>
               <button className="button secondary compact-btn" onClick={()=>onImportSource()} disabled={!native||disabled} title="支持多选或分批添加多个原片视频"><FolderOpen size={14}/>{sources.length?'添加视频':'上传原片'}</button>
               {agentMode==='chat'&&<>
                 <label className="studio-checkbox compact-check" title="提取原片真实人声对白时间轴">
@@ -432,6 +444,16 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
               </div>}
               <button type="button" className="chip-remove" title="移除此视频" aria-label={`移除 ${src.name}`} disabled={!native||disabled} onClick={()=>onRemoveSource?.(src.path)}><X size={12}/></button>
             </div>)}
+          </div>}
+          {showBgBox&&<div className="agent-bg-notes">
+            <textarea rows={2} value={backgroundNotes} disabled={disabled}
+              placeholder="可选：补充人物名单、身份关系或关键场景提示（例如：周恩来在监狱审讯犯人，非医院场景），建立索引和写稿会自动参考此信息。"
+              onChange={e=>setBackgroundNotes(e.target.value)}
+              onBlur={()=>{if(project&&(project.backgroundNotes||'')!==backgroundNotes.trim())onProjectChange({...project,backgroundNotes:backgroundNotes.trim()||undefined});}}/>
+          </div>}
+          {showOverview&&project?.analysis?.sourceIndex?.overview&&<div className="agent-overview-drawer">
+            <div className="overview-head"><strong>全局人物关系 · 故事主线 · 爆点总览</strong><button type="button" className="text-button" onClick={()=>setShowOverview(false)}>收起</button></div>
+            <pre>{project.analysis.sourceIndex.overview}</pre>
           </div>}
         </div>
 

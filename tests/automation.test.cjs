@@ -115,6 +115,16 @@ test('unverified final narration uses a neighboring transition instead of an unr
   assert.equal(rows[1].candidates[0].method,'fallback');
 });
 
+test('weak opening of a new paragraph anchors to that paragraph instead of bleeding previous scene',()=>{
+  const rows=[
+    {scriptText:'第一段。',voiceStart:0,voiceEnd:2,selected:0,candidates:[{start:628,end:630}]},
+    {weak:true,scriptText:'第二段第一句，第二段最后一句。',voiceStart:2,voiceEnd:6,selected:0,review:{index:-1},candidates:[{start:5,end:9}]},
+    {scriptText:'第二段第一句，第二段最后一句。',voiceStart:6,voiceEnd:9,selected:0,candidates:[{start:213.5,end:216.5}]},
+  ];
+  automation.connectTransitions({source:{duration:700}},rows);
+  assert.equal(rows[1].candidates[rows[1].selected].start,209.5);
+});
+
 test('automatic editing requires no confirmations, fills unmatched narration and keeps total voice time',async()=>{
   const p=engine.freshProject();p.source={path:path.resolve('片.mp4'),duration:100};p.voice={path:path.resolve('音.wav'),duration:20};
   p.analysis={source:{path:p.source.path,segments:[{start:22,end:28,text:'今天欢迎来外交部工作'}]},voice:{path:p.voice.path,duration:20,

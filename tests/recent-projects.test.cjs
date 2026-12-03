@@ -44,3 +44,25 @@ test('unreadable history is reported without overwriting its contents',()=>fixtu
   assert.equal(await fs.readFile(file,'utf8'),'broken-json');
   await assert.rejects(recentProjects(root).remember(path.join(root,'test.mp4'),'invalid'),/项目文件/);
 }));
+test('recent projects track exported videos, custom app projectsDir, and engine preserves lastExport',()=>fixture(async root=>{
+  const projectsDir=path.join(root,'projects'),exportsDir=path.join(root,'exports');
+  await fs.mkdir(projectsDir,{recursive:true});await fs.mkdir(exportsDir,{recursive:true});
+  const projFile=path.join(projectsDir,'ep9.yingxu');
+  const exportFile=path.join(exportsDir,'ep9_final.mp4');
+  await fs.writeFile(projFile,'{}');await fs.writeFile(exportFile,'mp4-stub');
+  const store=recentProjects(path.join(root,'data'),{projectsDir});
+  await store.remember(projFile,'第9集','p9',{exportPath:exportFile,exportName:'ep9_final.mp4'});
+  await store.remember(projFile,'第9集_改名','p9');
+  const list=await store.list();
+  assert.equal(list.length,1);
+  assert.equal(list[0].recovery,true);
+  assert.equal(list[0].exportPath,exportFile);
+  assert.equal(list[0].exportName,'ep9_final.mp4');
+  assert.equal(list[0].exportAvailable,true);
+  const engine=require('../electron/engine.cjs');
+  const p=engine.freshProject();
+  p.lastExport={path:exportFile,name:'ep9_final.mp4',duration:120,width:1920,height:1080,size:1024,exportedAt:'2026-12-02T10:00:00Z'};
+  const validated=engine.validateProject(p);
+  assert.equal(validated.lastExport.path,exportFile);
+  assert.equal(validated.lastExport.width,1920);
+}));
