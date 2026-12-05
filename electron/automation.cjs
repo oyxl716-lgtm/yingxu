@@ -368,10 +368,16 @@ function connectTransitions(project,rows){
         // Avoid flashing a brief sliver at the tail of prev scene across a cut boundary.
         const nextCut=scenes.find(sc=>sc.start>=anchorSc.end-0.05&&sc.end-sc.start>=length);
         if(nextCut&&!hitsReserved(nextCut.start,nextCut.start+length))target=nextCut.start;
-      }else if(nextSameParagraph&&anchorSc&&target<anchorSc.start&&anchorSc.start-target<length){
-        // Keep a transition before an active shot inside its compatible cut when room exists.
-        if(nextCand&&nextCand.start-anchorSc.start>=length&&!hitsReserved(nextCand.start-length,nextCand.start)){
+      }else if(nextSameParagraph&&anchorSc&&target<anchorSc.start){
+        // Keep a transition before an active shot inside its compatible cut when room exists,
+        // and never back across a cut into a villain/dark-room scene for a positive main-line opening.
+        const targetSc=scenes.find(sc=>target>=sc.start-0.05&&target<sc.end);
+        const anchorIsDark=/暗室|密谋|杀手/.test(`${anchorSc.setting||''} ${anchorSc.description||''}`);
+        const targetIsDark=/暗室|密谋|杀手/.test(`${targetSc?.setting||''} ${targetSc?.description||''}`);
+        if(anchorSc.start-target<length&&nextCand&&nextCand.start-anchorSc.start>=length&&!hitsReserved(nextCand.start-length,nextCand.start)){
           target=nextCand.start-length;
+        }else if(targetSc&&targetSc.id!==anchorSc.id&&targetIsDark&&!anchorIsDark&&!hitsReserved(anchorSc.start,anchorSc.start+length)){
+          target=anchorSc.start;
         }
       }
       if(hitsReserved(target,target+length)){
@@ -525,22 +531,31 @@ async function recoverCandidates(project,row,config,cacheDir,{signal}={}){
 function buildTimeline(project,matches){
   if(!Array.isArray(matches)||!matches.length)throw new Error('还没有匹配结果。');
   const clips=[];
-  for(const row of matches){
-    if(!row.confirmed)throw new Error('请先确认每段配音的候选画面。');
-    const candidate=row.candidates[row.selected];
-    if(!candidate||!Number.isFinite(candidate.start))throw new Error('候选画面无效，请重新检索。');
-    let remaining=Math.round(row.voiceEnd*30)-Math.round(row.voiceStart*30);
-    const candidateSrc=candidate.sourcePath?clipSource(project,candidate):null;
+  const pushPiece=(row,cand,framesNeeded)=>{
+    let remaining=framesNeeded;
+    const candidateSrc=cand.sourcePath?clipSource(project,cand):null;
     const activeSource=candidateSrc||project.source;
-    const resolved=resolveVirtualTime(activeSource,candidate.start);
+    const resolved=resolveVirtualTime(activeSource,cand.start);
     const boundStart=candidateSrc?0:resolved.offset;
     const boundEnd=candidateSrc?activeSource.duration:resolved.end;
     const boundMinFrames=Math.ceil(boundStart*30-1e-6);
     const boundMaxFrames=Math.floor(boundEnd*30+1e-6);
     const segFrames=Math.max(1,boundMaxFrames-boundMinFrames);
-    const first=Math.max(boundMinFrames,Math.min(boundMaxFrames-Math.min(remaining,segFrames),Math.round(candidate.start*30)))/30;
+    const first=Math.max(boundMinFrames,Math.min(boundMaxFrames-Math.min(remaining,segFrames),Math.round(cand.start*30)))/30;
+    const explicitSpeed=Number.isFinite(cand.speed)&&cand.speed>=0.5&&cand.speed<0.999?cand.speed:null;
+    if(explicitSpeed&&Number.isInteger(cand.durationFrames)&&cand.durationFrames>0){
+      const srcFrames=Math.max(1,Math.min(segFrames,Math.round((cand.end-cand.start)*30)));
+      const speedVal=Number((srcFrames/cand.durationFrames).toFixed(4));
+      clips.push({
+        id:engine.id(),start:first,end:Math.min(boundEnd,first+srcFrames/30),
+        durationFrames:cand.durationFrames,
+        ...(Math.abs(speedVal-1)>1e-3?{speed:speedVal}:{}),
+        label:row.text.slice(0,20),...(candidateSrc?{sourcePath:candidateSrc.path}:{}),matchId:row.id,weak:row.weak===true
+      });
+      if(clips.length>500)throw new Error('生成的片段超过 500 段，请缩短配音。');
+      return;
+    }
     let source=first;
-    if(!Number.isFinite(remaining)||remaining<0)throw new Error('配音时间无效。');
     // Loop only when the selected interval reaches the physical end of the source.
     while(remaining>0){
       const frames=Math.min(remaining,Math.floor((boundEnd-source)*30+1e-6));
@@ -550,6 +565,26 @@ function buildTimeline(project,matches){
       if(clips.length>500)throw new Error('生成的片段超过 500 段，请缩短配音。');
       remaining-=frames;source=first;
     }
+  };
+  for(const row of matches){
+    if(!row.confirmed)throw new Error('请先确认每段配音的候选画面。');
+    const candidate=row.candidates[row.selected];
+    if(!candidate||!Number.isFinite(candidate.start))throw new Error('候选画面无效，请重新检索。');
+    const totalFrames=Math.round(row.voiceEnd*30)-Math.round(row.voiceStart*30);
+    if(!Number.isFinite(totalFrames)||totalFrames<0)throw new Error('配音时间无效。');
+    if(Array.isArray(row.segments)&&row.segments.length>=2){
+      const firstSeg=row.segments[0],secondSeg=row.segments[1];
+      const f1=Number.isInteger(firstSeg.durationFrames)&&firstSeg.durationFrames>0
+        ?Math.min(totalFrames-1,firstSeg.durationFrames)
+        :Math.max(1,Math.min(totalFrames-1,Math.round((firstSeg.end-firstSeg.start)*30)));
+      const f2=totalFrames-f1;
+      if(f1>0&&f2>0){
+        pushPiece(row,firstSeg,f1);
+        pushPiece(row,{...secondSeg,durationFrames:f2},f2);
+        continue;
+      }
+    }
+    pushPiece(row,candidate,totalFrames);
   }
   const timeline=engine.validateProject({...project,clips,settings:{...project.settings,audio:'voice'}});
   return engine.validateProject(require('./original-dialogue.cjs').restoreDialogue(timeline).project);
@@ -653,18 +688,20 @@ async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,tempe
   let useStream=Boolean(stream);
   let currentMaxTokens=Number(disabled.maxTokensCap&&maxTokens>disabled.maxTokensCap?disabled.maxTokensCap:maxTokens)||4000;
   let compatRetries=0,timeoutRetries=0;
-  const connectTimeoutMs=Math.max(50,Number(firstByteTimeoutMs)||(useStream?60000:120000));
+  const hasInlineVideo=Array.isArray(messages)&&messages.some(m=>Array.isArray(m?.content)&&m.content.some(p=>p?.type==='image_url'&&String(p.image_url?.url||'').startsWith('data:video/')));
+  const defaultNonStreamMs=hasInlineVideo?240000:150000;
+  const connectTimeoutMs=Math.max(50,Number(firstByteTimeoutMs)||(useStream?60000:defaultNonStreamMs));
   const idleTimeoutMs=Math.max(50,Number(streamIdleTimeoutMs)||60000);
   for(let attempt=0;attempt<4;attempt++){
     signal?.throwIfAborted();
     let idleTimer=null;
     try{
       const timeoutCtrl=new AbortController();
-      const resetIdle=(ms=useStream?connectTimeoutMs:150000)=>{
+      const resetIdle=(ms=useStream?connectTimeoutMs:defaultNonStreamMs)=>{
         if(idleTimer)clearTimeout(idleTimer);
         idleTimer=setTimeout(()=>timeoutCtrl.abort(Object.assign(new Error('模型响应超时'),{name:'TimeoutError'})),ms);
       };
-      resetIdle(useStream?connectTimeoutMs:150000);
+      resetIdle(useStream?connectTimeoutMs:defaultNonStreamMs);
       const abort=signal?AbortSignal.any([signal,timeoutCtrl.signal]):timeoutCtrl.signal;
       const payload={
         model:config.model,messages,temperature,max_tokens:currentMaxTokens,

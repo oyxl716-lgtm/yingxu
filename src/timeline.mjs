@@ -17,18 +17,24 @@ export function editTimeline(project,action){
   }else if(action.type==='split'){
     const at=snap(action.at);
     if(at-c.start<1/30-1e-6||c.end-at<1/30-1e-6)throw new Error('请把播放头移到镜头中间再分割');
-    clips.splice(i,1,{...c,end:at},{...c,id:uuid(),start:at,label:c.label+' · 后段'});
+    const first={...c,end:at},second={...c,id:uuid(),start:at,label:c.label+' · 后段'};
+    delete first.durationFrames;delete first.speed;delete second.durationFrames;delete second.speed;
+    clips.splice(i,1,first,second);
   }else if(action.type==='trim'){
     const maxDur=clipSourceDuration(project,c);
     const start=action.edge==='start'?Math.max(0,Math.min(c.end-1/30,snap(action.at))):c.start;
     const end=action.edge==='end'?Math.max(c.start+1/30,Math.min(maxDur,snap(action.at))):c.end;
-    clips[i]={...c,start,end};
+    const updated={...c,start,end};
+    delete updated.durationFrames;delete updated.speed;
+    clips[i]=updated;
   }else if(action.type==='replace'){
     const duration=c.end-c.start;
     const nextPath=action.sourcePath||c.sourcePath;
     const maxDur=clipSourceDuration(project,{...c,sourcePath:nextPath});
     const start=Math.max(0,Math.min(maxDur-duration,snap(action.start)));
-    clips[i]={...c,start,end:start+duration,...(nextPath?{sourcePath:nextPath}:{}),posterUrl:action.posterUrl||undefined,weak:false};
+    const replaced={...c,start,end:start+duration,...(nextPath?{sourcePath:nextPath}:{}),posterUrl:action.posterUrl||undefined,weak:false};
+    delete replaced.durationFrames;delete replaced.speed;
+    clips[i]=replaced;
   }else throw new Error('不支持的镜头操作');
   if(clips.length>500)throw new Error('最多支持 500 个镜头');
   let matches=project.matches;

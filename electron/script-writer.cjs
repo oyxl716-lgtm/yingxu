@@ -21,7 +21,7 @@ const FORMAT_CONTRACT=`
 
 （如同一场连续有多句人物对白，换行继续写 说话人：“台词”；不要写多余解释。）
 3. 旁白段落紧接其后，正常分段书写（不要加“旁白：”前缀，不要用引号整行包住旁白）。
-4. 原画台词必须尽量贴近真实对白原话，不要凭空改写角色台词，以便后续精确检索原片音画。`.trim();
+4. 原画台词必须严守“实录原话”原则：优先一字不差摘录下方【原片对白时间索引】中的真实原句（如索引中有明显同音错字，可结合上下文和画面底部硬字幕修正错别字），绝不允许自己概括、脑补或改写成角色并未说出口的话标为“原画：”；如果不确定某句话原片是否真的说过，就写成普通旁白描述，不要硬插“原画：”。`.trim();
 
 function isGoogleOfficial(baseUrl){
   try{return new URL(baseUrl).hostname==='generativelanguage.googleapis.com';}
@@ -792,7 +792,7 @@ function buildChatSystemPrompt({source,sources,analysis,analysesByPath,sourceInd
   if(cleanBg)sections.push(`【用户补充人物与背景参考】\n${cleanBg}`);
   if(overviewText)sections.push(`【全局人物关系、故事主线与爆点总览】\n${overviewText}`);
   sections.push(`【已索引原片资料 — 分时段画面与剧情脉络】\n${chapterText||'(暂无画面分段索引)'}`);
-  sections.push(`【已索引原片资料 — 原片真实对白时间索引（挑选“原画：”台词请尽量一字不差使用原话）】\n${dialogueText||'(暂无对白索引)'}`);
+  sections.push(`【已索引原片资料 — 原片真实对白时间索引（“原画：”台词必须严格摘自原片真实原话或画面硬字幕，严禁自己编造/改写概括成“原画：”）】\n${dialogueText||'(暂无对白索引)'}`);
   return sections.join('\n\n');
 }
 

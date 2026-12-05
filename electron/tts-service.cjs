@@ -271,6 +271,29 @@ function ttsService({userDataDir,ffmpegPath,engine,fetchImpl=fetch}){
     throw new Error('IndexTTS 队列繁忙，等待超时。');
   }
 
+  async function prepareRefAudio(audioPath,workDir,ffmpeg,signal){
+    const fallback=async()=>({
+      buffer:await fs.readFile(audioPath),
+      name:path.basename(audioPath),
+    });
+    if(!ffmpeg||typeof engine.probe!=='function')return fallback();
+    let info=null;
+    try{info=await engine.probe(audioPath);}catch{return fallback();}
+    if(!info||!Number.isFinite(info.duration)||info.duration<=18)return fallback();
+    const clipped=path.join(workDir,'ref-15s.wav');
+    try{
+      await engine.run(ffmpeg,[
+        '-hide_banner','-loglevel','error','-y',
+        '-i',audioPath,
+        '-af','silenceremove=start_periods=1:start_duration=0.05:start_threshold=-45dB',
+        '-t','15','-ar','24000','-ac','1','-c:a','pcm_s16le',clipped,
+      ],{timeout:25000,signal});
+      const st=await fs.stat(clipped);
+      if(st.size>16000)return {buffer:await fs.readFile(clipped),name:'ref-15s.wav'};
+    }catch{}
+    return fallback();
+  }
+
   async function synthesizeVoiceover({scriptText,presetId,speed,volume,inferMode,autoStart=true,signal,onProgress=()=>{}}){
     const chunks=extractNarrationChunks(scriptText);
     if(!chunks.length)throw new Error('文案里没有可配音的旁白段落（仅含“原画：”对白，无需克隆配音）。');
@@ -285,10 +308,9 @@ function ttsService({userDataDir,ffmpegPath,engine,fetchImpl=fetch}){
       health=await startServer({signal,onProgress});
     }
 
-    const refBuffer=await fs.readFile(preset.audioPath);
-    const refName=path.basename(preset.audioPath);
     const work=await fs.mkdtemp(path.join(require('node:os').tmpdir(),'yingxu-tts-'));
     const ffmpeg=ffmpegPath();
+    const {buffer:refBuffer,name:refName}=await prepareRefAudio(preset.audioPath,work,ffmpeg,signal);
     const usedSpeed=speed!==undefined?Number(speed):state.speed;
     const usedVolume=volume!==undefined?Number(volume):state.volume;
     const usedMode=inferMode||state.inferMode;

@@ -142,7 +142,9 @@ function validateProject(input) {
     if(!Number.isFinite(c.start)||!Number.isFinite(c.end)||c.start<0||c.end<=c.start||
       !src||c.end>src.duration+.01) throw new Error('片段入点或出点超出了原片范围。');
     const sourcePath=c.sourcePath&&p.sources.some(s=>samePath(s.path,c.sourcePath))?clipSource(p,c).path:undefined;
-    return {id:typeof c.id==='string'?c.id:id(),start:c.start,end:c.end,label:String(c.label||'画面片段').slice(0,100),...(sourcePath?{sourcePath}:{}),...(c.audioRole==='original'?{audioRole:'original'}:{}),...(c.matchId?{matchId:String(c.matchId).slice(0,100),weak:c.weak===true}:{})};
+    const durationFrames=Number.isInteger(c.durationFrames)&&c.durationFrames>0?c.durationFrames:undefined;
+    const speed=Number.isFinite(c.speed)&&c.speed>=0.5&&c.speed<=2&&Math.abs(c.speed-1)>1e-3?Number(c.speed.toFixed(4)):undefined;
+    return {id:typeof c.id==='string'?c.id:id(),start:c.start,end:c.end,label:String(c.label||'画面片段').slice(0,100),...(sourcePath?{sourcePath}:{}),...(c.audioRole==='original'?{audioRole:'original'}:{}),...(c.matchId?{matchId:String(c.matchId).slice(0,100),weak:c.weak===true}:{}),...(durationFrames?{durationFrames}:{}),...(speed?{speed}:{})};
   });
   const clampScale=(v,fallback=100)=>Math.max(10,Math.min(500,Math.round(Number(v)||fallback)));
   const clampPos=v=>{const n=Math.round(Number(v));return Number.isFinite(n)?Math.max(-4000,Math.min(4000,n)):0;};
@@ -244,6 +246,7 @@ function validateProject(input) {
         })
           .map(c=>({start:c.start,end:c.end,text:String(c.text||'').slice(0,4000),score:Math.max(0,Math.min(1,Number(c.score)||0)),method:['visual-index','semantic','fallback'].includes(c.method)?c.method:'dialogue',...(c.sourcePath&&p.sources.some(s=>samePath(s.path,c.sourcePath))?{sourcePath:clipSource(p,c).path,sourceName:clipSource(p,c).name}:{})})),
         selected:Number.isInteger(r.selected)&&r.selected>=0&&r.selected<4?r.selected:0,confirmed:r.confirmed===true,
+        ...(Array.isArray(r.segments)&&r.segments.length?{segments:r.segments.slice(0,2).filter(sg=>Number.isFinite(sg?.start)&&Number.isFinite(sg?.end)&&sg.end>sg.start).map(sg=>({start:sg.start,end:sg.end,...(Number.isInteger(sg.durationFrames)&&sg.durationFrames>0?{durationFrames:sg.durationFrames}:{}),...(Number.isFinite(sg.speed)&&sg.speed>=0.5&&sg.speed<=2?{speed:Number(sg.speed.toFixed(4))}:{}),...(typeof sg.sourcePath==='string'?{sourcePath:sg.sourcePath}:{})}))}:{}),
         weak:r.weak===true,review:r.review?{index:Number(r.review.index),reason:String(r.review.reason||'').slice(0,1000)}:null}));
   }
   return p;
@@ -285,7 +288,8 @@ async function exportVideo(raw,output,{signal,onProgress=()=>{}}={}) {
   const plan=(await import('../shared/audio-plan.mjs')).audioPlan(project);
   const segmented=project.settings.audio==='story'||project.settings.audio==='voice'&&project.clips.some(c=>c.audioRole==='original');
   const ffmpeg=findTool('ffmpeg');
-  const totalFrames=project.clips.reduce((sum,c)=>sum+Math.max(1,Math.round((c.end-c.start)*30)),0);
+  const clipFrames=c=>Number.isInteger(c?.durationFrames)&&c.durationFrames>0?c.durationFrames:Math.max(1,Math.round((c.end-c.start)*30));
+  const totalFrames=project.clips.reduce((sum,c)=>sum+clipFrames(c),0);
   const total=totalFrames/30;
   const work=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-export-'));
   const staging=path.join(path.dirname(output),`.yingxu-${id()}.mp4`);
@@ -296,10 +300,11 @@ async function exportVideo(raw,output,{signal,onProgress=()=>{}}={}) {
     const sx = (uniformScale ? scale : scaleX) / 100;
     const sy = (uniformScale ? scale : scaleY) / 100;
     const isIdentity = Math.abs(sx - 1) < 1e-4 && Math.abs(sy - 1) < 1e-4 && posX === 0 && posY === 0;
-    const buildVf = src => {
+    const buildVf = (src, ptsFactor = 1) => {
       let vf;
+      const ptsPrefix = Math.abs(ptsFactor - 1) > 1e-3 ? [`setpts=${ptsFactor.toFixed(6)}*(PTS-STARTPTS)`] : [];
       if (isIdentity) {
-        vf = [`scale=${w}:${h}:force_original_aspect_ratio=decrease`, `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:black`, 'setsar=1', 'fps=30'];
+        vf = [...ptsPrefix, `scale=${w}:${h}:force_original_aspect_ratio=decrease`, `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:black`, 'setsar=1', 'fps=30'];
       } else {
         const srcW = Number(src?.width) || w;
         const srcH = Number(src?.height) || h;
@@ -312,6 +317,7 @@ async function exportVideo(raw,output,{signal,onProgress=()=>{}}={}) {
         const vx1 = Math.min(w, cx + scaledW), vy1 = Math.min(h, cy + scaledH);
         if (vx1 > vx0 && vy1 > vy0) {
           vf = [
+            ...ptsPrefix,
             `scale=${scaledW}:${scaledH}`,
             `crop=${vx1 - vx0}:${vy1 - vy0}:${vx0 - cx}:${vy0 - cy}`,
             `pad=${w}:${h}:${vx0}:${vy0}:black`,
@@ -319,7 +325,7 @@ async function exportVideo(raw,output,{signal,onProgress=()=>{}}={}) {
             'fps=30',
           ];
         } else {
-          vf = [`scale=${w}:${h}`, 'drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill', 'setsar=1', 'fps=30'];
+          vf = [...ptsPrefix, `scale=${w}:${h}`, 'drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill', 'setsar=1', 'fps=30'];
         }
       }
       if(project.settings.blackBar) vf.push(`drawbox=x=0:y=ih-${project.settings.barHeight}:w=iw:h=${project.settings.barHeight}:color=black:t=fill`);
@@ -328,8 +334,9 @@ async function exportVideo(raw,output,{signal,onProgress=()=>{}}={}) {
     const sourceAudio=project.settings.audio==='source';
     for(let i=0;i<project.clips.length;i++) {
       if(signal?.aborted) throw new Error('已取消导出');
-      const c=project.clips[i],clipSrc=clipSource(project,c),frames=Math.max(1,Math.round((c.end-c.start)*30)),duration=frames/30;
-      const args=['-hide_banner','-loglevel','error','-y','-ss',String(c.start),'-i',clipSrc.path];
+      const c=project.clips[i],clipSrc=clipSource(project,c),frames=clipFrames(c),duration=frames/30;
+      const srcDur=Math.max(1/30,c.end-c.start),ptsFactor=Math.abs(duration-srcDur)>1/60?(duration/srcDur):1;
+      const args=['-hide_banner','-loglevel','error','-y','-ss',String(c.start),'-t',String(srcDur),'-i',clipSrc.path];
       let partAudio=sourceAudio?'0:a:0':null;
       if(segmented){
         const part=plan[i];
@@ -337,14 +344,14 @@ async function exportVideo(raw,output,{signal,onProgress=()=>{}}={}) {
         else if(part.kind==='voice'&&part.voiceStart<project.voice.duration){args.push('-ss',String(part.voiceStart),'-i',project.voice.path);partAudio='1:a:0';}
         else {args.push('-f','lavfi','-i','anullsrc=r=48000:cl=stereo');partAudio='1:a:0';}
       }else if(sourceAudio&&!clipSrc.hasAudio){args.push('-f','lavfi','-i','anullsrc=r=48000:cl=stereo');partAudio='1:a:0';}
-      args.push('-t',String(duration),'-frames:v',String(frames),'-map','0:v:0','-vf',buildVf(clipSrc).join(','),'-c:v','libx264','-preset','veryfast','-crf','21','-pix_fmt','yuv420p');
+      args.push('-t',String(duration),'-frames:v',String(frames),'-map','0:v:0','-vf',buildVf(clipSrc,ptsFactor).join(','),'-c:v','libx264','-preset','veryfast','-crf','21','-pix_fmt','yuv420p');
       if(partAudio) args.push('-map',partAudio,'-af','apad','-c:a','aac','-ar','48000','-ac','2');
       else args.push('-an');
       args.push('-progress','pipe:1','-nostats',path.join(work,`part-${i}.mp4`));
       await run(ffmpeg,args,{signal,onProgress:sec=>onProgress({progress:Math.min(.94,(elapsed+Math.min(sec,duration))/total*.94),label:`正在处理片段 ${i+1} / ${project.clips.length}`})});
       elapsed+=duration;
     }
-    await fs.writeFile(path.join(work,'concat.txt'),project.clips.map((c,i)=>`file 'part-${i}.mp4'\nduration ${Math.max(1,Math.round((c.end-c.start)*30))/30}`).join('\n'));
+    await fs.writeFile(path.join(work,'concat.txt'),project.clips.map((c,i)=>`file 'part-${i}.mp4'\nduration ${clipFrames(c)/30}`).join('\n'));
     onProgress({progress:.96,label:'正在合成视频'});
     const args=['-hide_banner','-loglevel','error','-y','-f','concat','-safe','1','-i',path.join(work,'concat.txt')];
     if(project.settings.audio==='voice'&&!segmented) args.push('-i',project.voice.path,'-map','0:v:0','-map','1:a:0','-c:v','copy','-af','apad','-c:a','aac','-ar','48000','-ac','2','-t',String(total));

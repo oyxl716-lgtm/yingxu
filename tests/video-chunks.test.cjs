@@ -32,7 +32,7 @@ test('videoChunks probes relay capability, encodes watermarked chunks, and build
     else process.env.YINGXU_DISABLE_CLIP=prevDisableClip;
   });
 
-  // 2. Test negative probe caching cleanly.
+  // 2. Test negative probe caching cleanly vs transient empty response (never 24h-locks on empty "").
   const noVideoCfg={baseUrl:'https://no-video.example/v1',model:'text-only'};
   let noCalls=0;
   const no1=await videoChunks.probeInlineVideoSupport({
@@ -44,8 +44,23 @@ test('videoChunks probes relay capability, encodes watermarked chunks, and build
     chatImpl:async()=>{noCalls++;return '先红后蓝';},
   });
   assert.equal(no1,false);
-  assert.equal(no2,false,'negative probe result should be cached');
+  assert.equal(no2,false,'explicit NO_VIDEO probe result should be cached');
   assert.equal(noCalls,1);
+
+  const flakyCfg={baseUrl:'https://flaky-video.example/v1',model:'gemini-3-flash-preview'};
+  let flakyCalls=0,sawProbeTokens=0;
+  const f1=await videoChunks.probeInlineVideoSupport({
+    config:flakyCfg,ffmpeg,cacheDir:root,
+    chatImpl:async(_c,_m,opts)=>{flakyCalls++;sawProbeTokens=opts?.maxTokens||0;return '';},
+  });
+  const f2=await videoChunks.probeInlineVideoSupport({
+    config:flakyCfg,ffmpeg,cacheDir:root,
+    chatImpl:async()=>{flakyCalls++;return '先红后蓝';},
+  });
+  assert.ok(sawProbeTokens>=512,'probe should leave enough maxTokens for thinking models');
+  assert.equal(f1,false);
+  assert.equal(f2,true,'empty transient reply must not lock out inline video probe for 24h');
+  assert.equal(flakyCalls,2);
 
   // 3. Test positive probe + indexSource with openai-video-chunks + event-planner reuse.
   const okCfg={baseUrl:'https://video-relay.example/v1',model:'gemini-3-flash-preview',apiKey:'sk-test'};

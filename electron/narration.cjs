@@ -232,13 +232,26 @@ function alignNarration(voice,script,envelope=null){
 function auditTimeline(project){
   const boundaries=new Set([0,...(project.matches||[]).flatMap(r=>[frame(r.voiceStart),frame(r.voiceEnd)])]);
   let cursor=0,total=0;const errors=[];
+  const matchSpans=new Map();
   for(const clip of project.clips){
-    const length=Number.isInteger(clip.durationFrames)?clip.durationFrames:frame(clip.end-clip.start);
+    const length=Number.isInteger(clip.durationFrames)&&clip.durationFrames>0?clip.durationFrames:frame(clip.end-clip.start);
     total+=length;if(clip.audioRole==='original')continue;
     const row=project.matches?.find(r=>r.id===clip.matchId);
-    if(row&&(cursor!==frame(row.voiceStart)||cursor+length!==frame(row.voiceEnd)))errors.push(`镜头未对齐配音：${clip.label}`);
-    if(row&&!boundaries.has(cursor))errors.push('镜头起点不在配音句子边界');
+    if(row){
+      const existing=matchSpans.get(row.id);
+      if(existing){
+        if(existing.end!==cursor)errors.push(`镜头未连续对齐配音：${clip.label}`);
+        existing.end=cursor+length;
+      }else{
+        if(cursor!==frame(row.voiceStart))errors.push(`镜头未对齐配音：${clip.label}`);
+        if(!boundaries.has(cursor))errors.push('镜头起点不在配音句子边界');
+        matchSpans.set(row.id,{row,start:cursor,end:cursor+length});
+      }
+    }
     cursor+=length;
+  }
+  for(const {row,end} of matchSpans.values()){
+    if(end!==frame(row.voiceEnd))errors.push(`镜头总时长未对齐配音：${row.text?.slice(0,20)||row.id}`);
   }
   if(['voice','story'].includes(project.settings.audio)&&Math.abs(cursor-frame(project.voice?.duration||0))>0)errors.push('解说画面总帧数与配音总帧数不一致');
   if(errors.length)throw new Error(errors[0]+'，请重新自动匹配。');

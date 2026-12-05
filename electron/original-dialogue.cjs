@@ -1,5 +1,10 @@
 // A script is data. Only explicit original-dialogue markers select source sound.
 const crypto = require('node:crypto');
+const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const engine = require('./engine.cjs');
 const { normalize, timedCharacters } = require('./narration.cjs');
 const { requestJson, integer } = require('./model-json.cjs');
 const { resolveVirtualTime } = require('./multi-source.cjs');
@@ -176,7 +181,8 @@ function locateQuote(text, chars, near = 0) {
         : (n < 8 && recall >= 0.85 && res.maxRun >= Math.min(n, 4) && density >= 0.75);
       const fullMatch = n >= 8 && recall >= 0.56 && (
         (density >= 0.42 && (res.maxRun >= 5 || (res.maxRun >= 4 && recall >= 0.68))) ||
-        (density >= 0.30 && res.maxRun >= 7 && recall >= 0.58)
+        (density >= 0.30 && res.maxRun >= 7 && recall >= 0.58) ||
+        (n >= 12 && recall >= 0.72 && density >= 0.60 && res.maxRun >= 3)
       );
       if (!shortMatch && !fullMatch && !clauseMatch) continue;
 
@@ -241,53 +247,65 @@ function restoreDialogue(project, aiHits = null) {
   const clips = project.clips.filter(c => c.audioRole !== 'original');
   const rows = project.matches;
   const chars = sourceTimedChars(project);
+  const firstNarrationIdx = parts.findIndex(p => p.kind === 'narration');
 
   const slots = new Map();
   const insertedClips = [];
   const unmatched = [];
   let rowCursor = 0;
   let inserted = 0;
+  let hookOrigEnd = 0;
   let prevOrigEnd = 0;
 
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
     if (part.kind !== 'original') continue;
+    const isHook = firstNarrationIdx > 0 && i < firstNarrationIdx;
     const next = parts.slice(i + 1).find(p => p.kind === 'narration');
     let slot = clips.length;
     if (next) {
       const ri = matchNarrationSlot(rows, rowCursor, next.text);
       if (ri < 0) {
-        unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text });
+        unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text, isHook });
         continue;
       }
       rowCursor = ri;
       slot = clips.findIndex(c => c.matchId === rows[ri].id);
       if (slot < 0) {
-        unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text });
+        unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text, isHook });
         continue;
       }
     }
 
     const slotNear = clips[Math.min(slot, clips.length - 1)]?.start || 0;
-    const near = prevOrigEnd > 0 && (!slotNear || Math.abs(slotNear - prevOrigEnd) < 60) ? prevOrigEnd : slotNear;
-    const hit = locateQuote(part.text, chars, near) || (aiHits instanceof Map ? aiHits.get(i) : null);
+    const near = isHook
+      ? hookOrigEnd
+      : (prevOrigEnd > 0 && (!slotNear || Math.abs(slotNear - prevOrigEnd) < 60) ? prevOrigEnd : slotNear);
+    const localHit = locateQuote(part.text, chars, near);
+    const aiHit = aiHits instanceof Map ? aiHits.get(i) : null;
+    const hit = localHit || aiHit;
     if (!hit) {
       const prevNarration = parts.slice(0, i).reverse().find(p => p.kind === 'narration')?.text || '';
-      unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text, contextBefore: prevNarration, contextAfter: next?.text || '' });
+      unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text, contextBefore: prevNarration, contextAfter: next?.text || '', slot, isHook });
       continue;
     }
 
-    const { entry, hit: completed } = extendBoundedHit(part.text, hit, project.analysis.source.segments, project.source);
+    const skipAsrTrim = Boolean(!localHit && aiHit?.skipAsrExtend);
+    const { entry, hit: completed } = skipAsrTrim
+      ? { entry: resolveVirtualTime(project.source, hit.start), hit }
+      : extendBoundedHit(part.text, hit, project.analysis.source.segments, project.source);
     if (!entry.source?.hasAudio) {
-      unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text });
+      unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text, slot, isHook });
       continue;
     }
     let start = Math.max(entry.offset, Math.floor((completed.start - 0.08) * 30) / 30);
     let end = Math.min(Math.floor(entry.end * 30), Math.ceil((completed.end + 0.12) * 30)) / 30;
 
-    // Prevent consecutive original-dialogue clips from replaying overlapping audio.
+    // Prevent consecutive original-dialogue clips from replaying overlapping audio,
+    // but allow a body story scene to replay a dramatic line teased in the opening hook.
     let skipDuplicate = false;
     for (const prev of insertedClips) {
+      if (prev.isHook && !isHook && slot > prev.slot) continue;
       if (Math.min(prev.end, end) - Math.max(prev.start, start) <= 0.15) continue;
       if (start >= prev.start + 0.6 && start < prev.end) {
         if (end <= prev.end + 0.25) {
@@ -310,7 +328,7 @@ function restoreDialogue(project, aiHits = null) {
       continue;
     }
     if (end - start < 0.25) {
-      unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text });
+      unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text, slot, isHook });
       continue;
     }
 
@@ -323,8 +341,9 @@ function restoreDialogue(project, aiHits = null) {
     };
     if (!slots.has(slot)) slots.set(slot, []);
     slots.get(slot).push(clip);
-    insertedClips.push(clip);
-    prevOrigEnd = Math.max(prevOrigEnd, end);
+    insertedClips.push({ clip, get start() { return clip.start; }, get end() { return clip.end; }, set end(v) { clip.end = v; }, slot, isHook });
+    if (isHook) hookOrigEnd = Math.max(hookOrigEnd, end);
+    else prevOrigEnd = Math.max(prevOrigEnd, end);
     inserted++;
   }
 
@@ -399,10 +418,21 @@ function selectRelevantSegments(segments, items) {
     const query = `${item.text} ${item.speaker || ''}`;
     const qChars = [...new Set(contentChars(query))];
     const ctx = `${item.contextBefore || ''} ${item.contextAfter || ''}`;
+    const hint = item.windowHint;
+    const hasHint = hint && Number.isFinite(hint.minSec) && Number.isFinite(hint.maxSec) && hint.maxSec > hint.minSec;
+    let inWindow = [];
+    if (hasHint) {
+      for (let i = 0; i < segments.length; i++) {
+        if (segments[i].end >= hint.minSec - 15 && segments[i].start <= hint.maxSec + 15) inWindow.push(i);
+      }
+    }
+    const candidateIndices = inWindow.length ? inWindow : segments.map((_, idx) => idx);
+    const inSet = inWindow.length ? new Set(inWindow) : null;
     const scored = [];
-    for (let i = 0; i < segments.length; i++) {
+    for (const i of candidateIndices) {
       let end = i;
       while (end + 1 < segments.length && segments[end + 1].end - segments[i].start <= 18 && segments[end + 1].start - segments[end].end <= 3.5) {
+        if (inSet && !inSet.has(end + 1)) break;
         end++;
       }
       const joined = segments.slice(i, end + 1).map(s => s.text).join('');
@@ -456,13 +486,26 @@ async function locateUnmatchedWithModel(project, unmatchedItems, chatFn, config,
   const candidatesByItem = new Map();
   for (const chunk of chunks) {
     signal?.throwIfAborted();
+    const payloadItems = items.map((item, id) => {
+      const entry = {
+        id,
+        speaker: item.speaker,
+        quote: item.text,
+        before: (item.contextBefore || '').slice(-80),
+        after: (item.contextAfter || '').slice(0, 80)
+      };
+      if (item.windowHint && Number.isFinite(item.windowHint.minSec) && Number.isFinite(item.windowHint.maxSec)) {
+        entry.timeRangeSec = [Math.round(item.windowHint.minSec), Math.round(item.windowHint.maxSec)];
+      }
+      return entry;
+    });
     const prompt = [
       '你是影视对白定位助手。下面给出若干在解说文案中标为“原画”的人物对白，以及原片语音识别（ASR）候选时间段记录（格式：开始秒-结束秒|识别文字）。',
       '注意：ASR 常会在人物停顿处断句、出现口音/同音误词（例如“中国空军没有俘虏”断成“中国空军”和“我们也有服务”，或者外籍角色口音把“这才是真正的勇士，传我命令，厚葬这名空军”识别成“是尊敬的男人…这是我的命令 把这位余冠的人”），文案中的原画台词也可能做过轻微压缩或改写。',
-      '重要要求：1）如果候选中有多处相似开头，必须核对整句及紧接台词语义与上下文（speaker/before/after），选出完整吻合的一处；2）若一句话中间有几秒停顿或后半句发生同音误识，startSec 与 endSec 必须覆盖到整句说完的最后一段结束时间，切忌只截前半句！',
+      '重要要求：1）如果待查项带有 timeRangeSec（前后剧情时间窗），对应台词必须出现在该时间范围附近，严禁跨场去几十分钟外的其它场次凑局部相似词；2）如果候选中有多处相似开头，必须核对整句及紧接台词语义与上下文（speaker/before/after），选出完整吻合的一处；3）若一句话中间有几秒停顿或后半句发生同音误识，startSec 与 endSec 必须覆盖到整句说完的最后一段结束时间，切忌只截前半句！',
       '请找出每条“原画”台词在原片 ASR 中对应的连续起止秒数（startSec, endSec）。如果候选中确实没有对应台词，请返回 startSec: null, endSec: null。',
       '严格只返回 JSON：{"matches":[{"id":0,"startSec":2433.8,"endSec":2440.2}]}，数量必须覆盖全部待查编号。',
-      `待查原画对白：${JSON.stringify(items.map((item, id) => ({ id, speaker: item.speaker, quote: item.text, before: (item.contextBefore || '').slice(-80), after: (item.contextAfter || '').slice(0, 80) })))}`,
+      `待查原画对白：${JSON.stringify(payloadItems)}`,
       `原片 ASR 候选分段：\n${chunk.join('\n')}`
     ].join('\n');
 
@@ -478,6 +521,10 @@ async function locateUnmatchedWithModel(project, unmatchedItems, chatFn, config,
       if (id < 0 || id >= items.length || record?.startSec === null || record?.endSec === null) continue;
       const startSec = Number(record.startSec), endSec = Number(record.endSec);
       if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec || endSec - startSec > 40) continue;
+      const hint = items[id].windowHint;
+      if (hint && Number.isFinite(hint.minSec) && Number.isFinite(hint.maxSec) && hint.maxSec > hint.minSec) {
+        if (endSec < hint.minSec - 20 || startSec > hint.maxSec + 20) continue;
+      }
       let matchedSegs = segments.filter(s => Math.min(s.end, endSec) - Math.max(s.start, startSec) > 0.15);
       if (!matchedSegs.length) matchedSegs = segments.filter(s => s.end > startSec - 0.15 && s.start < endSec + 0.15);
       while (matchedSegs.length > 1 && sharedCharCount(items[id].text, matchedSegs[0].text, true) === 0) matchedSegs = matchedSegs.slice(1);
@@ -533,25 +580,68 @@ function extendIncompletePrefixHit(quoteText, hit, segments, duration = Infinity
   const res = lcsStats(joined, qNorm);
   if (!res || !res.matchedIndices.length || res.len / joined.length < 0.65) return hit;
 
-  let remaining = qNorm.length - 1 - res.matchedIndices[res.matchedIndices.length - 1];
-  if (remaining < 3) return hit;
-
   let curStart = hit.start;
   let curEnd = Math.max(hit.end, matchedSegs[matchedSegs.length - 1].end);
+  const firstIdx = segments.indexOf(matchedSegs[0]);
   const lastIdx = segments.indexOf(matchedSegs[matchedSegs.length - 1]);
-  if (lastIdx < 0) return hit;
 
-  for (let nextIdx = lastIdx + 1; nextIdx < segments.length && remaining >= 2; nextIdx++) {
-    const nextSeg = segments[nextIdx];
-    const gap = nextSeg.start - curEnd;
-    if (gap < -0.2 || gap > 2.4) break;
-    const nextNorm = normalize(nextSeg.text);
-    if (!nextNorm || nextNorm.length > remaining * 2 + 4) break;
-    if (nextSeg.end - curStart > 16) break;
-    curEnd = Math.min(duration, Math.max(curEnd, nextSeg.end));
-    remaining -= nextNorm.length;
+  let prefixRem = res.matchedIndices[0];
+  if (firstIdx > 0 && prefixRem >= 3) {
+    const prefixSlice = qNorm.slice(0, prefixRem + 2);
+    for (let prevIdx = firstIdx - 1; prevIdx >= 0 && prefixRem >= 2; prevIdx--) {
+      const prevSeg = segments[prevIdx];
+      const gap = curStart - prevSeg.end;
+      if (gap < -0.2 || gap > 2.4) break;
+      const prevNorm = normalize(prevSeg.text);
+      if (!prevNorm || prevNorm.length > prefixRem * 2 + 4) break;
+      if (curEnd - prevSeg.start > 18) break;
+      const overlap = sharedCharCount(prefixSlice, prevNorm, true);
+      if (overlap < 1 && !(gap <= 0.35 && prevNorm.length <= prefixRem + 2)) break;
+      curStart = Math.max(0, Math.min(curStart, prevSeg.start));
+      prefixRem -= prevNorm.length;
+    }
+  }
+
+  let remaining = qNorm.length - 1 - res.matchedIndices[res.matchedIndices.length - 1];
+  if (lastIdx >= 0 && remaining >= 3) {
+    for (let nextIdx = lastIdx + 1; nextIdx < segments.length && remaining >= 2; nextIdx++) {
+      const nextSeg = segments[nextIdx];
+      const gap = nextSeg.start - curEnd;
+      if (gap < -0.2 || gap > 2.4) break;
+      const nextNorm = normalize(nextSeg.text);
+      if (!nextNorm || nextNorm.length > remaining * 2 + 4) break;
+      if (nextSeg.end - curStart > 18) break;
+      curEnd = Math.min(duration, Math.max(curEnd, nextSeg.end));
+      remaining -= nextNorm.length;
+    }
   }
   return { ...hit, start: curStart, end: curEnd };
+}
+
+function attachBodyWindowHints(parts, unmatched, hitsMap, duration) {
+  const firstNarrationIdx = parts.findIndex(p => p.kind === 'narration');
+  const isHookIdx = idx => firstNarrationIdx > 0 && idx < firstNarrationIdx;
+  const maxDur = Number.isFinite(duration) && duration > 0 ? duration : Infinity;
+  for (const item of unmatched) {
+    if (isHookIdx(item.partIndex)) continue;
+    let prevHit = null, nextHit = null;
+    for (let j = item.partIndex - 1; j >= 0; j--) {
+      if (isHookIdx(j) || !hitsMap.has(j)) continue;
+      prevHit = hitsMap.get(j);
+      break;
+    }
+    for (let j = item.partIndex + 1; j < parts.length; j++) {
+      if (isHookIdx(j) || !hitsMap.has(j)) continue;
+      nextHit = hitsMap.get(j);
+      break;
+    }
+    if (!prevHit && !nextHit) continue;
+    const minSec = prevHit ? Math.max(0, prevHit.end - 8) : 0;
+    const maxSec = nextHit ? Math.min(maxDur, nextHit.start + 8) : maxDur;
+    if (Number.isFinite(maxSec) && maxSec > minSec + 2) {
+      item.windowHint = { minSec, maxSec };
+    }
+  }
 }
 
 async function resolveOriginalMap(project, chatFn, config, options = {}) {
@@ -560,25 +650,30 @@ async function resolveOriginalMap(project, chatFn, config, options = {}) {
   const parts = parseScript(project.script?.text);
   const chars = sourceTimedChars(project);
   if (!chars.length) return result;
+  const firstNarrationIdx = parts.findIndex(p => p.kind === 'narration');
   const unmatched = [];
-  let cursor = 0;
+  let hookCursor = 0;
+  let bodyCursor = 0;
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
     if (part.kind !== 'original') continue;
-    const rawHit = locateQuote(part.text, chars, cursor);
+    const isHook = firstNarrationIdx > 0 && i < firstNarrationIdx;
+    const rawHit = locateQuote(part.text, chars, isHook ? hookCursor : bodyCursor);
     if (rawHit) {
       const { entry, hit } = extendBoundedHit(part.text, rawHit, project.analysis.source.segments, project.source);
       if (entry.source?.hasAudio) {
         result.set(i, hit);
-        cursor = hit.end;
+        if (isHook) hookCursor = hit.end;
+        else bodyCursor = hit.end;
       }
     } else {
       const prevNarration = parts.slice(0, i).reverse().find(p => p.kind === 'narration')?.text || '';
       const nextNarration = parts.slice(i + 1).find(p => p.kind === 'narration')?.text || '';
-      unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text, contextBefore: prevNarration, contextAfter: nextNarration });
+      unmatched.push({ partIndex: i, speaker: part.speaker, text: part.text, contextBefore: prevNarration, contextAfter: nextNarration, isHook });
     }
   }
   if (unmatched.length && chatFn && config?.baseUrl && config?.model) {
+    attachBodyWindowHints(parts, unmatched, result, project.source?.duration);
     const aiHits = await locateUnmatchedWithModel(project, unmatched, chatFn, config, options);
     for (const [partIndex, rawHit] of aiHits) {
       const part = parts[partIndex];
@@ -594,20 +689,302 @@ function collectReservedIntervals(project, extraHits = null) {
   const chars = sourceTimedChars(project);
   if (!chars.length) return [];
   const parts = parseScript(project.script?.text);
+  const firstNarrationIdx = parts.findIndex(p => p.kind === 'narration');
   const intervals = [];
-  let cursor = 0;
+  let hookCursor = 0;
+  let bodyCursor = 0;
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
     if (part.kind !== 'original') continue;
-    const rawHit = locateQuote(part.text, chars, cursor) || (extraHits instanceof Map ? extraHits.get(i) : null);
+    const isHook = firstNarrationIdx > 0 && i < firstNarrationIdx;
+    const rawHit = locateQuote(part.text, chars, isHook ? hookCursor : bodyCursor) || (extraHits instanceof Map ? extraHits.get(i) : null);
     if (!rawHit) continue;
     const { entry, hit } = extendBoundedHit(part.text, rawHit, project.analysis.source.segments, project.source);
-    cursor = hit.end;
+    if (isHook) hookCursor = hit.end;
+    else bodyCursor = hit.end;
     const start = Math.max(entry.offset, hit.start - 0.12);
     const end = Math.min(entry.end, hit.end + 0.12);
     if (end > start) intervals.push({ start, end, text: part.text });
   }
   return intervals;
+}
+
+function computeTimelineWindows(project, parts, unmatched, mergedHits) {
+  const nonOrigClips = (project.clips || []).filter(c => c.audioRole !== 'original');
+  const chars = sourceTimedChars(project);
+  const firstNarrationIdx = parts.findIndex(p => p.kind === 'narration');
+  const isHookIdx = idx => firstNarrationIdx > 0 && idx < firstNarrationIdx;
+  const knownHits = new Map(mergedHits instanceof Map ? mergedHits : []);
+  let hookCursor = 0, bodyCursor = 0;
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i].kind !== 'original' || knownHits.has(i)) continue;
+    const isHook = isHookIdx(i);
+    const rawHit = locateQuote(parts[i].text, chars, isHook ? hookCursor : bodyCursor);
+    if (rawHit) {
+      knownHits.set(i, rawHit);
+      if (isHook) hookCursor = rawHit.end;
+      else bodyCursor = rawHit.end;
+    }
+  }
+  const duration = Number(project.source?.duration) || 0;
+  const result = [];
+  for (const item of unmatched) {
+    if (isHookIdx(item.partIndex)) {
+      result.push({ ...item, windows: [] });
+      continue;
+    }
+    let prevOrig = null, prevOrigPartIdx = -1, nextOrig = null;
+    for (let j = item.partIndex - 1; j >= 0; j--) {
+      if (!isHookIdx(j) && knownHits.has(j)) { prevOrig = knownHits.get(j); prevOrigPartIdx = j; break; }
+    }
+    for (let j = item.partIndex + 1; j < parts.length; j++) {
+      if (!isHookIdx(j) && knownHits.has(j)) { nextOrig = knownHits.get(j); break; }
+    }
+    const lowOrig = prevOrig ? Math.max(0, prevOrig.end - 2) : 0;
+    const highOrig = nextOrig ? Math.min(duration, nextOrig.start + 2) : duration;
+
+    const slot = Number.isInteger(item.slot) ? item.slot : nonOrigClips.length;
+    const findAnchor = (from, step) => {
+      for (let k = from; k >= 0 && k < nonOrigClips.length && Math.abs(k - from) <= 3; k += step) {
+        if (!nonOrigClips[k]?.weak) return nonOrigClips[k];
+      }
+      return nonOrigClips[from] || null;
+    };
+    const prevClip = slot > 0 ? findAnchor(slot - 1, -1) : null;
+    const nextClip = slot < nonOrigClips.length ? findAnchor(slot, 1) : null;
+    const anchors = [prevClip?.start, prevClip?.end, nextClip?.start, nextClip?.end]
+      .filter(t => Number.isFinite(t) && t >= lowOrig - 20 && t <= highOrig + 20);
+
+    let winStart = lowOrig, winEnd = highOrig;
+    if (prevOrig && item.partIndex - prevOrigPartIdx <= 2) {
+      // Consecutive/adjacent line in the same conversation right after prevOrig.
+      winStart = lowOrig;
+      winEnd = Math.min(highOrig, lowOrig + 60);
+    } else if (anchors.length) {
+      const aMin = Math.min(...anchors), aMax = Math.max(...anchors);
+      if (aMax - aMin <= 240) {
+        winStart = prevOrig && aMin - lowOrig <= 125 ? lowOrig : Math.max(lowOrig, aMin - 55);
+        winEnd = nextOrig && highOrig - aMax <= 125 ? highOrig : Math.min(highOrig, aMax + 45);
+      } else if (nextClip && Number.isFinite(nextClip.start) && nextClip.start >= lowOrig && nextClip.start <= highOrig) {
+        winStart = Math.max(lowOrig, nextClip.start - 110);
+        winEnd = Math.min(highOrig, (nextClip.end || nextClip.start) + 30);
+      }
+    } else if (winEnd - winStart > 180) {
+      if (nextOrig) winStart = Math.max(lowOrig, nextOrig.start - 150);
+      else if (prevOrig) winEnd = Math.min(highOrig, prevOrig.end + 150);
+    }
+
+    const entry = resolveVirtualTime(project.source, (winStart + winEnd) / 2);
+    winStart = Math.max(entry.offset, winStart);
+    winEnd = Math.min(entry.end, winEnd);
+    const windows = [];
+    if (winEnd - winStart >= 1.5 && entry.source?.hasAudio) {
+      if (winEnd - winStart <= 155) {
+        windows.push({ start: winStart, end: winEnd, entry });
+      } else {
+        const firstEnd = Math.min(winEnd, winStart + 145);
+        const secondStart = Math.max(winStart, winEnd - 145);
+        windows.push({ start: winStart, end: firstEnd, entry });
+        if (secondStart > winStart + 15) windows.push({ start: secondStart, end: winEnd, entry });
+      }
+    }
+    result.push({
+      ...item,
+      windowHint: windows.length ? { minSec: Math.min(...windows.map(w => w.start)), maxSec: Math.max(...windows.map(w => w.end)) } : item.windowHint,
+      windows
+    });
+  }
+  return result;
+}
+
+function clusterMediaRequests(windowedItems) {
+  const flat = [];
+  for (const item of windowedItems) {
+    for (const w of (item.windows || [])) flat.push({ item, win: w });
+  }
+  flat.sort((a, b) => a.win.entry.index - b.win.entry.index || a.win.start - b.win.start);
+  const clusters = [];
+  for (const entry of flat) {
+    const last = clusters.at(-1);
+    const sameSource = last && last.entry.index === entry.win.entry.index;
+    const mergedStart = last ? Math.min(last.start, entry.win.start) : entry.win.start;
+    const mergedEnd = last ? Math.max(last.end, entry.win.end) : entry.win.end;
+    if (sameSource && entry.win.start <= last.end + 25 && mergedEnd - mergedStart <= 155) {
+      last.start = mergedStart;
+      last.end = mergedEnd;
+      if (!last.items.some(it => it.partIndex === entry.item.partIndex)) last.items.push(entry.item);
+    } else {
+      clusters.push({ start: entry.win.start, end: entry.win.end, entry: entry.win.entry, items: [entry.item] });
+    }
+  }
+  return clusters;
+}
+
+async function extractAudioVideoWindow({ sourcePath, localStart, durationSec, globalBaseSec, outFile, ffmpeg, signal, runImpl = engine.run }) {
+  const fontCandidates = ['C:/Windows/Fonts/consola.ttf', 'C:/Windows/Fonts/arial.ttf'];
+  const foundFont = fontCandidates.find(p => fsSync.existsSync(p));
+  const fontOpt = foundFont ? `fontfile='${foundFont.replace(/:/g, '\\:')}':` : '';
+  const vf = `fps=2,scale=480:-2,drawtext=${fontOpt}text='%{eif\\:t+${Math.floor(globalBaseSec)}\\:d}s':x=8:y=8:fontsize=20:fontcolor=white:box=1:boxcolor=black@0.75:boxborderw=4`;
+  await runImpl(ffmpeg, [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-ss', String(localStart.toFixed(3)),
+    '-i', sourcePath,
+    '-t', String(durationSec.toFixed(3)),
+    '-vf', vf,
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-ac', '1', '-b:a', '64k',
+    '-movflags', '+faststart',
+    outFile
+  ], { timeout: Math.max(60000, Math.ceil(durationSec * 1500)), signal });
+}
+
+async function recoverDialogueFromMedia(project, windowedItems, chatFn, config, { cacheDir, ffmpeg, signal, onProgress, probeImpl, runImpl } = {}) {
+  const hits = new Map();
+  if (!config?.baseUrl || !config?.model || !ffmpeg || !chatFn) return hits;
+  const videoChunks = require('./video-chunks.cjs');
+  const clusters = clusterMediaRequests(windowedItems);
+  if (!clusters.length) return hits;
+
+  const probe = probeImpl || (opts => videoChunks.probeInlineVideoSupport(opts));
+  if (!(await probe({ config, ffmpeg, cacheDir, signal, chatImpl: chatFn }))) return hits;
+
+  const segments = project.analysis?.source?.segments || [];
+  for (let ci = 0; ci < clusters.length; ci++) {
+    signal?.throwIfAborted();
+    const cluster = clusters[ci];
+    const pending = cluster.items.filter(it => !hits.has(it.partIndex));
+    if (!pending.length) continue;
+
+    const srcEntry = cluster.entry;
+    const localStart = Math.max(0, Math.floor(cluster.start - srcEntry.offset));
+    const localEnd = Math.min(srcEntry.source?.duration || (srcEntry.end - srcEntry.offset), Math.ceil(cluster.end - srcEntry.offset));
+    const durationSec = localEnd - localStart;
+    if (durationSec < 1 || !await videoChunks.isRealSourceFile(srcEntry.source)) continue;
+
+    const globalStart = srcEntry.offset + localStart;
+    const globalEnd = srcEntry.offset + localEnd;
+    const cacheKey = crypto.createHash('sha1').update(JSON.stringify([
+      srcEntry.source.path, srcEntry.source.size, globalStart, globalEnd, config.baseUrl, config.model,
+      pending.map(p => [p.partIndex, p.speaker, p.text])
+    ])).digest('hex');
+    const cacheFile = cacheDir ? path.join(cacheDir, `dialogue-av-v1-${cacheKey}.json`) : null;
+
+    let cachedMatches = null;
+    if (cacheFile) {
+      try {
+        const saved = JSON.parse(await fs.readFile(cacheFile, 'utf8'));
+        if (Array.isArray(saved?.matches)) cachedMatches = saved.matches;
+      } catch {}
+    }
+
+    if (!cachedMatches) {
+      onProgress?.({ progress: 0.89 + 0.02 * ((ci + 1) / clusters.length), label: `正在听取原声与字幕补检对白（${ci + 1}/${clusters.length} 段）` });
+      const tmpMp4 = path.join(os.tmpdir(), `yx-dlg-${Date.now()}-${Math.random().toString(16).slice(2)}.mp4`);
+      try {
+        await extractAudioVideoWindow({
+          sourcePath: srcEntry.source.path,
+          localStart,
+          durationSec,
+          globalBaseSec: globalStart,
+          outFile: tmpMp4,
+          ffmpeg,
+          signal,
+          runImpl
+        });
+        const b64 = (await fs.readFile(tmpMp4)).toString('base64');
+        const asrHint = segments
+          .filter(s => s.end >= globalStart - 2 && s.start <= globalEnd + 2)
+          .map(s => `${s.start.toFixed(1)}-${s.end.toFixed(1)}|${s.text}`)
+          .join('\n');
+        const queryItems = pending.map((it, id) => ({
+          id,
+          speaker: it.speaker,
+          quote: it.text,
+          before: (it.contextBefore || '').slice(-60),
+          after: (it.contextAfter || '').slice(0, 60)
+        }));
+        const prompt = [
+          `这是一段截取自原片的带原声音轨视频（时间范围为 ${Math.round(globalStart)} 秒到 ${Math.round(globalEnd)} 秒，画面左上角白底/黑底秒数水印即全局源片秒数）。`,
+          '本地语音识别此前漏掉或认歪了以下解说文案里标为“原画”的人物对白（例如哭喊、方言、重叠对白或外语专有名词）。',
+          '请你务必【仔细听视频里的真实人物原声】并结合【画面底部硬字幕与角色口型】，精确定位每条对白实际说话的起止秒数（必须按左上角水印对应的全局源片秒数返回）。',
+          '注意：文案中的原画台词可能带有轻微转写偏差或压缩；只要在该片段原声与字幕中明确听/看到对应人物说出了实质同义或同一句原话，就给出该句从开口到说完的起止秒数；如果这一小段里确实无人说出对应台词，请返回 startSec: null, endSec: null。',
+          '严格只返回 JSON：{"matches":[{"id":0,"startSec":410.5,"endSec":414.2}]}',
+          `待查原画对白：${JSON.stringify(queryItems)}`,
+          asrHint ? `这段区间内的残缺 ASR 参考（仅供辅助，可能有错漏字）：\n${asrHint}` : ''
+        ].filter(Boolean).join('\n');
+
+        const value = await requestJson(chatFn, config, [{
+          role: 'user',
+          content: [
+            { type: 'text', text: prompt },
+            { type: 'image_url', image_url: { url: `data:video/mp4;base64,${b64}` } }
+          ]
+        }], {
+          signal,
+          maxTokens: 1500,
+          label: '音画联合精听补检原画对白',
+          validate: res => (Array.isArray(res?.matches) ? res : undefined)
+        });
+        cachedMatches = value.matches;
+        if (cacheFile) {
+          await fs.mkdir(cacheDir, { recursive: true }).catch(() => {});
+          const tmp = `${cacheFile}.tmp`;
+          await fs.writeFile(tmp, JSON.stringify({ matches: cachedMatches }), 'utf8').catch(() => {});
+          await fs.rename(tmp, cacheFile).catch(() => {});
+        }
+      } finally {
+        await fs.rm(tmpMp4, { force: true }).catch(() => {});
+      }
+    }
+
+    for (const record of (cachedMatches || [])) {
+      const id = integer(record?.id);
+      if (id < 0 || id >= pending.length || record?.startSec === null || record?.endSec === null) continue;
+      const startSec = Number(record.startSec), endSec = Number(record.endSec);
+      if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) continue;
+      if (endSec - startSec < 0.3 || endSec - startSec > 35) continue;
+      if (startSec < globalStart - 1.5 || endSec > globalEnd + 1.5) continue;
+      const start = Math.max(srcEntry.offset, startSec);
+      const end = Math.min(srcEntry.end, endSec);
+      if (end > start + 0.25) {
+        hits.set(pending[id].partIndex, { start, end, skipAsrExtend: true });
+      }
+    }
+  }
+  return hits;
+}
+
+async function recoverDialogueAfterTimeline(project, initialHits, chatFn, config, options = {}) {
+  const mergedHits = new Map(initialHits instanceof Map ? initialHits : []);
+  let current = restoreDialogue(project, mergedHits);
+  if (!current.unmatched?.length || !config?.baseUrl || !config?.model || !chatFn) {
+    return current;
+  }
+
+  const parts = parseScript(project.script?.text);
+  const windowed = computeTimelineWindows(project, parts, current.unmatched, mergedHits);
+
+  // Pass 1: tighten ASR-based lookup using post-timeline narration brackets (especially if initialHits lacked timeline bounds).
+  const retryItems = !initialHits?.size ? windowed : windowed.filter(w => w.windowHint && w.windowHint.maxSec - w.windowHint.minSec <= 320);
+  if (retryItems.length && project.analysis?.source?.segments?.length) {
+    const asrRetry = await locateUnmatchedWithModel(project, retryItems, chatFn, config, options);
+    if (asrRetry.size) {
+      for (const [partIndex, hit] of asrRetry) mergedHits.set(partIndex, hit);
+      current = restoreDialogue(project, mergedHits);
+    }
+  }
+
+  // Pass 2: if quotes are STILL missing (ASR missed shouting/dialect/foreign names), listen & read subtitles from compact AV clips.
+  if (current.unmatched?.length) {
+    const stillWindowed = computeTimelineWindows(project, parts, current.unmatched, mergedHits);
+    const avHits = await recoverDialogueFromMedia(project, stillWindowed, chatFn, config, options);
+    if (avHits.size) {
+      for (const [partIndex, hit] of avHits) mergedHits.set(partIndex, hit);
+      current = restoreDialogue(project, mergedHits);
+    }
+  }
+
+  return current;
 }
 
 module.exports = {
@@ -617,5 +994,8 @@ module.exports = {
   locateUnmatchedWithModel,
   restoreDialogueWithModel,
   resolveOriginalMap,
-  collectReservedIntervals
+  collectReservedIntervals,
+  computeTimelineWindows,
+  recoverDialogueFromMedia,
+  recoverDialogueAfterTimeline
 };

@@ -11,7 +11,7 @@ import RecentProjects from './RecentProjects.jsx';
 import InspirationAgent from './InspirationAgent.jsx';
 import VoiceStudio from './VoiceStudio.jsx';
 import {editTimeline} from './timeline.mjs';
-import {audioPlan} from '../shared/audio-plan.mjs';
+import {audioPlan,clipTimelineDuration} from '../shared/audio-plan.mjs';
 
 const native=Boolean(window.yingxu);
 const api=async(name,...args)=>{
@@ -81,10 +81,11 @@ function App(){
   const sources=getSources(project);
   const exportedVideo=project?.lastExport?.available?project.lastExport:null;
   const activeVideoSource=mode==='export'&&exportedVideo?exportedVideo:(mode==='timeline'?clipSource(project,clip):(sources.find(s=>s.path===previewSourcePath)||project?.source||null));
-  const total=clips.reduce((sum,c)=>sum+c.end-c.start,0),offset=clips.slice(0,Math.max(0,clipIndex)).reduce((sum,c)=>sum+c.end-c.start,0);
+  const total=clips.reduce((sum,c)=>sum+clipTimelineDuration(c),0),offset=clips.slice(0,Math.max(0,clipIndex)).reduce((sum,c)=>sum+clipTimelineDuration(c),0);
   const voiceMode=['voice','story'].includes(project?.settings.audio);
   const soundPlan=project?audioPlan(project):[];
-  const timelineTime=mode==='timeline'&&playing&&voiceMode?Math.min(total,voiceTime):(clip?Math.min(total,Math.max(offset,offset+sourceTime-clip.start)):0);
+  const clipSpeed=clip?((clip.end-clip.start)/(clipTimelineDuration(clip)||1)):1;
+  const timelineTime=mode==='timeline'&&playing&&voiceMode?Math.min(total,voiceTime):(clip?Math.min(total,Math.max(offset,offset+(sourceTime-clip.start)/(clipSpeed||1))):0);
   projectRef.current=project;selectedRef.current=selected;modeRef.current=mode;savedPathRef.current=savedPath;
   const notice=useCallback((text,type='info')=>{clearTimeout(toastTimer.current);setToast({text,type});toastTimer.current=setTimeout(()=>setToast(null),type==='error'?9000:4500);},[]);
   const change=fn=>{const old=projectRef.current,next=typeof fn==='function'?fn(old):fn;if(next===old)return;history.current.undo.push(old);if(history.current.undo.length>40)history.current.undo.shift();history.current.redo=[];projectRef.current=next;setProject(next);setHistoryTick(n=>n+1);setDirty(true);};
@@ -303,12 +304,13 @@ function App(){
         if(next.kind==='voice'){if(part.kind!=='voice'||Math.abs(audio.currentTime-next.voiceStart)>.12)audio.currentTime=next.voiceStart;if(audio.paused)audio.play().catch(()=>{});}else audio.pause();
         setVoiceTime(next.start);setSourceTime(next.sourceStart);
       }else{
-        const expected=part.sourceStart+local;
+        const expected=part.sourceStart+local*(part.speed||1);
         if(voiceClock&&!pendingVideoRef.current&&video.readyState>=1&&!video.seeking){
           const drift=expected-video.currentTime;
-          if(Math.abs(drift)>0.75||drift<-0.20){video.playbackRate=1;video.currentTime=expected;}
-          else if(drift>0.08){video.playbackRate=Math.min(1.45,1+drift*0.8);}
-          else if(video.playbackRate!==1){video.playbackRate=1;}
+          const baseRate=part.speed||1;
+          if(Math.abs(drift)>0.75||drift<-0.20){video.playbackRate=baseRate;video.currentTime=expected;}
+          else if(Math.abs(drift)>0.08){video.playbackRate=Math.min(1.45,Math.max(0.55,baseRate+drift*0.8));}
+          else if(Math.abs(video.playbackRate-baseRate)>0.02){video.playbackRate=baseRate;}
         }else if(video.playbackRate!==1){video.playbackRate=1;}
         if(now-lastPaint>45){setVoiceTime(part.start+local);setSourceTime(expected);lastPaint=now;}
       }
@@ -321,11 +323,11 @@ function App(){
     if(mode==='source'||mode==='export'){player.current.currentTime=seconds;setSourceTime(seconds);return;}
     let remaining=seconds;
     for(let i=0;i<clips.length;i++){
-      const c=clips[i],duration=c.end-c.start;
+      const c=clips[i],duration=clipTimelineDuration(c),speed=(c.end-c.start)/(duration||1);
       if(remaining<duration||i===clips.length-1){
         const curClip=clips.find(item=>item.id===selectedRef.current);
         const switching=clipSource(projectRef.current,c)?.url!==clipSource(projectRef.current,curClip)?.url;
-        const seekTarget=c.start+Math.min(remaining,duration);
+        const seekTarget=c.start+Math.min(remaining,duration)*speed;
         selectedRef.current=c.id;setSelected(c.id);
         if(switching){pendingVideoRef.current={time:seekTarget,play:playing};}
         else{player.current.currentTime=seekTarget;}

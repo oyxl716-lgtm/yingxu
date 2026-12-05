@@ -151,7 +151,7 @@ def scenes(req):
     duration=float(req['duration'])
     emit('progress',progress=0,label='正在检测原片镜头边界')
     proc=subprocess.run([req['ffmpeg'],'-hide_banner','-loglevel','info','-i',req['path'],
-        '-an','-vf',"scale=320:-2,fps=6,select='gt(scene,0.28)',showinfo",'-f','null','-'],
+        '-an','-vf',"scale=320:-2,fps=6,select='gt(scene,0.14)',showinfo",'-f','null','-'],
         stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,check=True,
         creationflags=0x08000000 if os.name=='nt' else 0,timeout=max(180,duration))
     points=[0.0]
@@ -163,7 +163,7 @@ def scenes(req):
     for a,b in zip(points,points[1:]):
         # Long static dialogue scenes also need multiple temporal references.
         start=a
-        while b-start>14:
+        while b-start>16:
             result.append(dict(start=start,end=start+12));start+=12
         result.append(dict(start=start,end=b))
     return dict(scenes=result)
@@ -499,15 +499,17 @@ def draft(req):
     try:
         for i,clip in enumerate(project['clips']):
             src_path,src_info,source=get_video_material(clip)
-            frames=max(1,int((clip['end']-clip['start'])*fps+0.5))
+            frames=clip['durationFrames'] if isinstance(clip.get('durationFrames'),int) and clip['durationFrames']>0 else max(1,int((clip['end']-clip['start'])*fps+0.5))
+            src_frames=max(1,int((clip['end']-clip['start'])*fps+0.5))
             start_us=round(cursor_frames*1e6/fps);end_us=round((cursor_frames+frames)*1e6/fps)
             seg_dur=end_us-start_us
             source_us=round(int(clip['start']*fps+0.5)*1e6/fps)
             if source_us>=source.duration:source_us=max(0,source.duration-1)
-            v_dur=min(seg_dur,source.duration-source_us)
+            src_dur_us=min(round(src_frames*1e6/fps),source.duration-source_us)
+            v_dur=seg_dur if frames==src_frames else src_dur_us
             clip_cfg=jy.ClipSettings(scale_x=sx,scale_y=sy,transform_x=tx,transform_y=ty) if has_clip_transform else None
-            vseg=jy.VideoSegment(source,jy.Timerange(start_us,v_dur),source_timerange=jy.Timerange(source_us,v_dur),
-                volume=1 if audio=='source' else 0,clip_settings=clip_cfg)
+            vseg=jy.VideoSegment(source,jy.Timerange(start_us,seg_dur),source_timerange=jy.Timerange(source_us,min(v_dur,source.duration-source_us)),
+                speed=None,volume=1 if audio=='source' else 0,clip_settings=clip_cfg)
             vseg.uniform_scale=uniform
             script.add_segment(vseg,'原片画面')
             original=clip.get('audioRole')=='original'

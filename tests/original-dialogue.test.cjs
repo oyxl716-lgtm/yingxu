@@ -1,6 +1,6 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs/promises'),path=require('node:path'),os=require('node:os');
 const engine=require('../electron/engine.cjs'),automation=require('../electron/automation.cjs');
-const {parseScript,restoreDialogue,locateQuote,restoreDialogueWithModel}=require('../electron/original-dialogue.cjs');
+const {parseScript,restoreDialogue,locateQuote,restoreDialogueWithModel,resolveOriginalMap,recoverDialogueAfterTimeline}=require('../electron/original-dialogue.cjs');
 const narration=require('../electron/narration.cjs');
 const first='大家走进会议室开始开会。',second='散会后他们一起回家。';
 const quote='这件事情一定要办得妥妥当当。';
@@ -226,5 +226,114 @@ test('restoreDialogue trims/advances consecutive overlapping quotes so rapid dia
   assert.ok(orig.length>=3);
   for(let i=1;i<orig.length;i++){
     assert.ok(orig[i].start>=orig[i-1].end-0.05,`original clip ${i} (${orig[i].start}) must not overlap prev (${orig[i-1].end})`);
+  }
+});
+
+test('opening hook repeat does not suppress body dialogue and backward homophone prefix extension keeps full quote',()=>{
+  const script=[
+    '原画：',
+    '小环：“我喝耗子药我不活了我！”',
+    '前面经过一整段铺垫。',
+    '原画：',
+    '小环：“我喝耗子药我不活了我！”',
+    '二孩：“那生一堆儿子，个个都是浅皮麻子呀。”',
+    '说完屋里陷入沉默。',
+  ].join('\n');
+  const segments=[
+    {start:735.50,end:739.86,text:'我喝耗子药我不活了我'},
+    {start:3419.58,end:3421.26,text:'那生意对儿子'},
+    {start:3421.26,end:3424.12,text:'个儿个儿都是浅瓶麻子呀'},
+  ];
+  const project={
+    source:{path:path.resolve('source.mp4'),duration:3600,hasAudio:true},
+    settings:{audio:'story'},
+    script:{text:script},
+    analysis:{source:{segments}},
+    matches:[
+      {id:'m0',text:'前面经过一整段铺垫。',scriptText:'前面经过一整段铺垫。',voiceStart:0,voiceEnd:2,selected:0,candidates:[{start:220,end:222}]},
+      {id:'m1',text:'说完屋里陷入沉默。',scriptText:'说完屋里陷入沉默。',voiceStart:2,voiceEnd:4,selected:0,candidates:[{start:3425,end:3427}]},
+    ],
+    clips:[
+      {id:'c0',matchId:'m0',start:220,end:222,label:'前面经过一整段铺垫。'},
+      {id:'c1',matchId:'m1',start:3425,end:3427,label:'说完屋里陷入沉默。'},
+    ],
+  };
+  const res=restoreDialogue(project);
+  const orig=res.project.clips.filter(c=>c.audioRole==='original');
+  assert.equal(orig.length,3,'opening hook and body quote must both exist plus dialect quote');
+  assert.ok(orig[2].start<=3419.65&&orig[2].end>=3424.1,'dialect homophone quote must include leading prefix segment');
+});
+
+test('timeline windowHint blocks far-away mis-match and AV clip recovery catches ASR-missed crying dialogue',async()=>{
+  const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-dlg-av-'));
+  try{
+    const fakeSource=path.join(tmp,'ep.mp4');
+    await fs.writeFile(fakeSource,Buffer.alloc(81920,1));
+    const script=[
+      '老两口追到冰河边。',
+      '原画：',
+      '二孩：“别打了，你别打了，你快住手！”',
+      '二孩吓得摔倒在雪地里。',
+      '原画：',
+      '婆婆：“你这是干什么呀，你这孩子！”',
+      '旁边的张石匠气得抬脚踹了两下。',
+    ].join('\n');
+    const segments=[
+      {start:401.0,end:403.0,text:'娘'},
+      {start:415.5,end:417.6,text:'你这是干什么呀 你这孩子'},
+      {start:2566.0,end:2567.2,text:'别打了 兔崽子'},
+    ];
+    const project={
+      source:{path:fakeSource,size:81920,duration:3000,hasAudio:true},
+      settings:{audio:'story'},
+      script:{text:script},
+      analysis:{source:{segments}},
+      matches:[
+        {id:'m0',text:'老两口追到冰河边。',scriptText:'老两口追到冰河边。',voiceStart:0,voiceEnd:1.5,selected:0,candidates:[{start:395,end:396.5}]},
+        {id:'m1',text:'二孩吓得摔倒在雪地里。',scriptText:'二孩吓得摔倒在雪地里。',voiceStart:1.5,voiceEnd:3,selected:0,candidates:[{start:406,end:408}]},
+        {id:'m2',text:'旁边的张石匠气得抬脚踹了两下。',scriptText:'旁边的张石匠气得抬脚踹了两下。',voiceStart:3,voiceEnd:5,selected:0,candidates:[{start:418,end:420}]},
+      ],
+      clips:[
+        {id:'c0',matchId:'m0',start:395,end:396.5,label:'老两口追到冰河边。'},
+        {id:'c1',matchId:'m1',start:406,end:408,label:'二孩吓得摔倒在雪地里。'},
+        {id:'c2',matchId:'m2',start:418,end:420,label:'旁边的张石匠气得抬脚踹了两下。'},
+      ],
+    };
+
+    const mapOutOfWindow=await resolveOriginalMap(project,async()=>{
+      return JSON.stringify({matches:[{id:0,startSec:2566.0,endSec:2567.2}]});
+    },{baseUrl:'https://example.com/v1',model:'test-model'});
+    assert.equal(mapOutOfWindow.has(2),false,'pre-anchor quote must not jump past next anchor into 2566s');
+
+    let sawVideoInput=false;
+    const recovered=await recoverDialogueAfterTimeline(
+      project,
+      null,
+      async(_cfg,msgs)=>{
+        const content=msgs[0]?.content;
+        if(Array.isArray(content)&&content.some(c=>c.type==='image_url')){
+          sawVideoInput=true;
+          return JSON.stringify({matches:[{id:0,startSec:409.2,endSec:413.8}]});
+        }
+        return JSON.stringify({matches:[{id:0,startSec:null,endSec:null}]});
+      },
+      {baseUrl:'https://example.com/v1',model:'test-model'},
+      {
+        cacheDir:tmp,
+        ffmpeg:'ffmpeg',
+        probeImpl:async()=>true,
+        runImpl:async(_bin,args)=>{
+          const outPath=args.at(-1);
+          await fs.writeFile(outPath,Buffer.from('fake-mp4-bytes'));
+        }
+      }
+    );
+    assert.equal(sawVideoInput,true,'must invoke AV recovery when local/ASR lookup leaves quote unmatched');
+    assert.equal(recovered.inserted,2);
+    assert.equal(recovered.skipped,0);
+    const avClip=recovered.project.clips.find(c=>c.audioRole==='original'&&c.label.includes('别打了'));
+    assert.ok(avClip&&avClip.start>=409.0&&avClip.end<=414.2,'recovered AV clip must preserve timestamp window');
+  }finally{
+    await fs.rm(tmp,{recursive:true,force:true});
   }
 });

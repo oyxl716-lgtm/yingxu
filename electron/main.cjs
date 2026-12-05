@@ -415,17 +415,14 @@ const calls={
         }catch(error){if(task.signal.aborted)throw error;}
       }
       const result=await automation.autoTimeline(virtualProject,{...task,
-        arrange:config?rows=>eventPlanner.planRows(virtualProject,rows,config,analysisCache(),{...task,concurrency:4,aiDialogueHits,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir()}):null});
-      if(aiDialogueHits?.size&&result.originalDialogue?.skipped>0){
+        arrange:config?rows=>eventPlanner.planRows(virtualProject,rows,config,analysisCache(),{...task,concurrency:2,aiDialogueHits,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir()}):null});
+      if((aiDialogueHits?.size||config)&&result.originalDialogue?.skipped>0){
         try{
-          const recovered=require('./original-dialogue.cjs').restoreDialogue(result.project,aiDialogueHits);
-          result.project=recovered.project;
-          result.originalDialogue={inserted:recovered.inserted,skipped:recovered.skipped};
-        }catch{}
-      }else if(config&&result.originalDialogue?.skipped>0){
-        try{
-          task.onProgress({progress:.89,label:'正在用模型补检未命中的原画对白'});
-          const recovered=await require('./original-dialogue.cjs').restoreDialogueWithModel(result.project,automation.chat,config,{signal:task.signal});
+          if(config)task.onProgress({progress:.89,label:'正在结合时间线与原声音画补检未命中的原画对白'});
+          const recovered=await require('./original-dialogue.cjs').recoverDialogueAfterTimeline(
+            result.project,aiDialogueHits,automation.chat,config,
+            {cacheDir:analysisCache(),ffmpeg:engine.findTool('ffmpeg'),signal:task.signal,onProgress:task.onProgress}
+          );
           result.project=recovered.project;
           result.originalDialogue={inserted:recovered.inserted,skipped:recovered.skipped};
         }catch(error){if(task.signal.aborted)throw error;}
@@ -764,7 +761,7 @@ const calls={
         onProgress:ev=>task.onProgress({...ev,progress:0.52+(ev.progress||0)*0.40}),
         arrange:activeConfig?rows=>eventPlanner.planRows(virtualProject,rows,activeConfig,analysisCache(),{
           ...task,
-          concurrency:4,
+          concurrency:2,
           aiDialogueHits,
           modelsDir:modelsDir(),
           bundledModelsDir:bundledModelsDir(),

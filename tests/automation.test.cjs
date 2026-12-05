@@ -136,6 +136,20 @@ test('weak opening of a new paragraph anchors to that paragraph instead of bleed
   ];
   automation.connectTransitions({source:{duration:700}},rows);
   assert.equal(rows[1].candidates[rows[1].selected].start,209.5);
+
+  // Never step backwards across a scene cut into a villain dark-room shot for a positive opening.
+  const rowsDark=[
+    {weak:true,scriptText:'外交之行开始。',voiceStart:0,voiceEnd:3,selected:0,review:{index:-1},candidates:[{start:5,end:8}]},
+    {scriptText:'外交之行开始。',voiceStart:3,voiceEnd:6,selected:0,candidates:[{start:70,end:73}]},
+  ];
+  automation.connectTransitions({
+    source:{duration:200},
+    _plannedScenes:[
+      {id:0,start:58,end:70,setting:'室内暗室',description:'叶翔之密谋'},
+      {id:1,start:70,end:82,setting:'室外白天',description:'代表团赴会'},
+    ],
+  },rowsDark);
+  assert.ok(rowsDark[0].candidates[rowsDark[0].selected].start>=70,'positive opening transition must not back into 58-70s dark room');
 });
 
 test('automatic editing requires no confirmations, fills unmatched narration and keeps total voice time',async()=>{

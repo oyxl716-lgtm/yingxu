@@ -1,13 +1,13 @@
 import React,{useRef,useState,useEffect} from 'react';
-import {audioPlan} from '../shared/audio-plan.mjs';
+import {audioPlan,clipTimelineFrames,clipTimelineDuration} from '../shared/audio-plan.mjs';
 import {Layers3,Film,Music2,Plus,Minus,Scissors,Trash2,Copy,Undo2,Redo2,ScanLine,ArrowLeft,ArrowRight} from 'lucide-react';
 const time=(s=0)=>`${String(Math.floor(s/60)).padStart(2,'0')}:${(s%60).toFixed(1).padStart(4,'0')}`;
 const getSources=project=>Array.isArray(project?.sources)&&project.sources.length?project.sources:(project?.source?[project.source]:[]);
 const clipSource=(project,clip)=>{const list=getSources(project);return (clip?.sourcePath&&list.find(s=>s.path===clip.sourcePath))||list[0]||null;};
 export default function Timeline({project,selected,currentTime,onSelect,onSeek,onEdit,onUndo,onRedo,canUndo,canRedo,onMatch,onReplace,onImport,disabled}){
-  const clips=project?.clips||[],sources=getSources(project),total=clips.reduce((n,c)=>n+c.end-c.start,0),[zoom,setZoom]=useState(1),[trim,setTrim]=useState(null),[drop,setDrop]=useState(null);
-  const displayClips=clips.map(item=>trim?.id===item.id?{...item,[trim.edge]:trim.at}:item);
-  const displayFrames=displayClips.map(item=>Math.max(1,Math.round((item.end-item.start)*30)));
+  const clips=project?.clips||[],sources=getSources(project),total=clips.reduce((n,c)=>n+clipTimelineDuration(c),0),[zoom,setZoom]=useState(1),[trim,setTrim]=useState(null),[drop,setDrop]=useState(null);
+  const displayClips=clips.map(item=>trim?.id===item.id?{...item,[trim.edge]:trim.at,durationFrames:undefined,speed:undefined}:item);
+  const displayFrames=displayClips.map(item=>clipTimelineFrames(item));
   const totalFrames=displayFrames.reduce((n,f)=>n+f,0);
   const canvas=useRef(null),dragging=useRef(null),trimRef=useRef(null),suppressClick=useRef(false),scroll=useRef(null);
   const c=clips.find(c=>c.id===selected),index=clips.indexOf(c);
@@ -52,11 +52,11 @@ export default function Timeline({project,selected,currentTime,onSelect,onSeek,o
             onDragOver={e=>{if(disabled||!dragging.current)return;e.preventDefault();e.stopPropagation();const rect=e.currentTarget.getBoundingClientRect();setDrop({id:item.id,after:e.clientX>rect.left+rect.width/2});if(e.clientX>scroll.current.getBoundingClientRect().right-50)scroll.current.scrollLeft+=35;else if(e.clientX<scroll.current.getBoundingClientRect().left+50)scroll.current.scrollLeft-=35;}}
             onDrop={e=>{e.preventDefault();e.stopPropagation();if(dragging.current&&drop)onEdit({type:'reorder',id:dragging.current,target:drop.id,after:drop.after});dragging.current=null;setDrop(null);}}
             onDragEnd={()=>{dragging.current=null;setDrop(null);}}
-            onClick={()=>{if(!suppressClick.current)onSelect(item.id);}} onDoubleClick={e=>{const rect=e.currentTarget.getBoundingClientRect();let offset=clips.slice(0,i).reduce((n,c)=>n+c.end-c.start,0);onSeek(offset+(e.clientX-rect.left)/rect.width*(item.end-item.start));}}
+            onClick={()=>{if(!suppressClick.current)onSelect(item.id);}} onDoubleClick={e=>{const rect=e.currentTarget.getBoundingClientRect();let offset=clips.slice(0,i).reduce((n,c)=>n+clipTimelineDuration(c),0);onSeek(offset+(e.clientX-rect.left)/rect.width*clipTimelineDuration(item));}}
             onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();onSelect(item.id);}}}
-            title={`${item.label}${itemSrcIdx>=0?` · 视频${itemSrcIdx+1}(${itemSrc.name})`:''} · ${time(display.start)} — ${time(display.end)}${item.weak?' · 自动选取的过渡画面':''}`}>
+            title={`${item.label}${itemSrcIdx>=0?` · 视频${itemSrcIdx+1}(${itemSrc.name})`:''} · ${time(display.start)} — ${time(display.end)}${display.speed&&display.speed<0.99?` · 慢放 ${Number(display.speed).toFixed(2)}x`:''}${item.weak?' · 自动选取的过渡画面':''}`}>
             <div className="clip-strip" style={{backgroundImage:`url("${item.posterUrl||itemSrc?.posterUrl||project.source.posterUrl}")`}}/><div className="clip-overlay"/>
-            <span className="clip-number">{itemSrcIdx>=0?`V${itemSrcIdx+1} · `:''}{String(i+1).padStart(2,'0')}{item.audioRole==='original'?' · 原画对白':item.weak?' · 过渡':''}</span><strong>{item.label}</strong><span className="clip-length">{time(display.end-display.start)}</span>
+            <span className="clip-number">{itemSrcIdx>=0?`V${itemSrcIdx+1} · `:''}{String(i+1).padStart(2,'0')}{item.audioRole==='original'?' · 原画对白':display.speed&&display.speed<0.99?` · ${Number(display.speed).toFixed(2)}x`:item.weak?' · 过渡':''}</span><strong>{item.label}</strong><span className="clip-length">{time(clipTimelineDuration(display))}</span>
             <span role="slider" tabIndex={selected===item.id?0:-1} aria-label={`镜头 ${i+1} 入点拖柄`} aria-valuemin={0} aria-valuemax={itemSrc?.duration||project.source.duration} aria-valuenow={display.start} className="clip-handle left" onPointerDown={e=>beginTrim(e,item,'start')} onKeyDown={e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();onEdit({type:'trim',id:item.id,edge:'start',at:item.start+(e.key==='ArrowLeft'?-1:1)/30});}}}/>
             <span role="slider" tabIndex={selected===item.id?0:-1} aria-label={`镜头 ${i+1} 出点拖柄`} aria-valuemin={0} aria-valuemax={itemSrc?.duration||project.source.duration} aria-valuenow={display.end} className="clip-handle right" onPointerDown={e=>beginTrim(e,item,'end')} onKeyDown={e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();onEdit({type:'trim',id:item.id,edge:'end',at:item.end+(e.key==='ArrowLeft'?-1:1)/30});}}}/>
           </div>;

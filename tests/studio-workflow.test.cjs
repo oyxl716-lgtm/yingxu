@@ -162,6 +162,45 @@ test('ttsService skips per-chunk ffmpeg re-encode when wav is already 24kHz mono
   }
 });
 
+test('ttsService auto-trims long (>18s) reference voice prompts to 15s to prevent IndexTTS positional max_len crash',async()=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-tts-trimref-'));
+  try{
+    const refFile=path.join(dir,'long-ref.wav');
+    await fs.writeFile(refFile,Buffer.from('LONG_REF_WAV'));
+    let sentBufferLen=0,trimCmd=null;
+    const valid24k=Buffer.alloc(20000,1);
+    valid24k.write('RIFF',0,'ascii');valid24k.writeUInt32LE(19992,4);valid24k.write('WAVE',8,'ascii');
+    valid24k.write('fmt ',12,'ascii');valid24k.writeUInt32LE(16,16);valid24k.writeUInt16LE(1,20);
+    valid24k.writeUInt16LE(1,22);valid24k.writeUInt32LE(24000,24);valid24k.writeUInt32LE(48000,28);
+    valid24k.writeUInt16LE(2,32);valid24k.writeUInt16LE(16,34);valid24k.write('data',36,'ascii');valid24k.writeUInt32LE(19956,40);
+
+    const fakeEngine={
+      probe:async()=>({duration:113.8}),
+      run:async(_cmd,args)=>{
+        if(args.includes('-t')&&args[args.indexOf('-t')+1]==='15')trimCmd=args;
+        await fs.writeFile(args[args.length-1],valid24k);
+        return Buffer.alloc(0);
+      },
+    };
+    const fakeFetch=async(url,init={})=>{
+      if(url.endsWith('/health'))return {ok:true,json:async()=>({status:'ok',model:'IndexTTS-1.5',busy:false})};
+      if(url.endsWith('/tts')){
+        const blob=init.body.get('prompt_audio');
+        sentBufferLen=blob.size;
+        return {ok:true,arrayBuffer:async()=>valid24k.buffer.slice(0,48)};
+      }
+      throw new Error('unexpected url '+url);
+    };
+    const service=ttsService({userDataDir:dir,ffmpegPath:()=>'ffmpeg',engine:fakeEngine,fetchImpl:fakeFetch});
+    const state=await service.addPreset({name:'长样本音色',sourceFile:refFile});
+    await service.synthesizeVoiceover({scriptText:'测试长样本自动裁剪防崩溃。',presetId:state.presets[0].id,autoStart:false});
+    assert.ok(trimCmd&&trimCmd.includes('15'),'must run ffmpeg 15s trim on >18s reference prompt');
+    assert.equal(sentBufferLen,valid24k.length,'must upload trimmed 15s buffer instead of 113.8s raw file');
+  }finally{
+    await fs.rm(dir,{recursive:true,force:true});
+  }
+});
+
 test('concurrent supports 4 parallel lanes and automation.chat retries transient 500/524 relay errors',async()=>{
   let active=0,peak=0;
   const out=await concurrent([0,1,2,3,4,5,6,7],async v=>{

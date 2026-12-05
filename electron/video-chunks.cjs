@@ -9,7 +9,7 @@ const {concurrent}=require('./concurrent.cjs');
 const {requestJson,integer}=require('./model-json.cjs');
 
 const VIDEO_CHUNKS_VERSION=1;
-const SCENE_CARDS_VERSION=1;
+const SCENE_CARDS_VERSION=2;
 const PROBE_TTL_FAIL_MS=24*60*60*1000;
 
 const sha1=value=>crypto.createHash('sha1').update(JSON.stringify(value)).digest('hex');
@@ -65,7 +65,7 @@ async function probeInlineVideoSupport({config,ffmpeg,cacheDir,signal,chatImpl=a
   if(!ffmpeg||!config?.baseUrl||!config?.model||isGoogleOfficialHost(config.baseUrl))return false;
   if(cacheDir)await fs.mkdir(cacheDir,{recursive:true});
   const probeFile=cacheDir
-    ?path.join(cacheDir,`video-relay-probe-v1-${sha1([config.baseUrl,config.model])}.json`)
+    ?path.join(cacheDir,`video-relay-probe-v2-${sha1([config.baseUrl,config.model])}.json`)
     :null;
   if(probeFile){
     try{
@@ -92,10 +92,11 @@ async function probeInlineVideoSupport({config,ffmpeg,cacheDir,signal,chatImpl=a
         {type:'text',text:'这个3秒测试视频前半段和后半段分别是什么纯色？如果看不到视频画面请只回复 NO_VIDEO；如果看到了请简短回答颜色顺序（例如：先红后蓝）。'},
         {type:'image_url',image_url:{url:`data:video/mp4;base64,${b64}`}},
       ],
-    }],{signal,maxTokens:80,temperature:0});
+    }],{signal,maxTokens:512,temperature:0});
     const text=String(reply||'');
     const ok=/红/.test(text)&&/蓝/.test(text)&&!/NO_VIDEO/i.test(text);
-    if(probeFile){
+    const shouldPersistFail=/NO_VIDEO/i.test(text)||(/红|蓝|色|video/i.test(text)&&text.trim().length>=4);
+    if(probeFile&&(ok||shouldPersistFail)){
       const tmp=probeFile+'.tmp';
       await fs.writeFile(tmp,JSON.stringify({ok,reply:text.slice(0,120),checkedAt:Date.now()}),'utf8');
       await fs.rename(tmp,probeFile);
@@ -167,11 +168,17 @@ async function prepareWatermarkedChunks(source,fingerprint,cacheDir,ffmpeg,{chun
 }
 
 async function ensureSourceScenes(source,fingerprint,cacheDir,ffmpeg,{workerImpl=automation.worker,signal,onProgress}={}){
-  const cutFile=path.join(cacheDir,`scene-cuts-2-${fingerprint}.json`);
+  const cutFile=path.join(cacheDir,`scene-cuts-3-${fingerprint}.json`);
   try{
     const saved=JSON.parse(await fs.readFile(cutFile,'utf8'));
     if(Array.isArray(saved)&&saved.length)return saved;
   }catch{}
+  if(!await isRealSourceFile(source)){
+    try{
+      const legacy=JSON.parse(await fs.readFile(path.join(cacheDir,`scene-cuts-2-${fingerprint}.json`),'utf8'));
+      if(Array.isArray(legacy)&&legacy.length)return legacy;
+    }catch{}
+  }
   onProgress?.({progress:0.04,label:'正在检测原片物理切镜位置'});
   const result=await workerImpl({action:'scenes',path:source.path,duration:source.duration,ffmpeg},{signal});
   const scenes=(result?.scenes||[]).map((sc,i)=>({...sc,id:Number.isInteger(sc.id)?sc.id:i}));
@@ -195,6 +202,7 @@ function buildShotInputList(scenesInChunk,segs){
       id:sc.id,
       s:Number(sc.start.toFixed(1)),
       e:Number(sc.end.toFixed(1)),
+      w:`${Math.round(sc.start)}s~${Math.round(sc.end)}s`,
       ...(line?{d:line}:{}),
     };
   });
@@ -212,13 +220,14 @@ async function requestChunkBatch({chunk,totalChunks,shotsBatch,dialogueSegs,clea
     ?`"summary":"本段按时间顺序列出的详细剧情实景记录（350~600字，标注[分:秒]，写清场所、出场人物、关键动作、核心道具及对白冲突，严禁把台词提到却没出现在画面里的地点写成当前场景）",`
     :'';
   const prompt=[
-    `这是原片第 ${chunk.index+1}/${totalChunks} 段连续 1fps 视频（${chunk.label}，即原片 ${Math.round(chunk.start)}s 至 ${Math.round(chunk.end)}s）。画面左上角黑框白字始终印着真实原片秒数（例如 165s），请以此秒数核对事件。`,
+    `这是原片第 ${chunk.index+1}/${totalChunks} 段连续 1fps 视频（${chunk.label}，即原片 ${Math.round(chunk.start)}s 至 ${Math.round(chunk.end)}s）。画面左上角黑框白字始终印着真实原片秒数（例如 165s），请以此秒数严格核对事件。`,
     cleanBg?`【已知人物/背景参考（帮助准确人名对应，场景地点仍须以视频实际画面为准）】\n${cleanBg.slice(0,2000)}`:'',
     `请结合下方参考对白与物理切镜列表，只返回一个严格 JSON 对象（字符串内不要使用未转义双引号，禁止 Markdown 围栏或解释文字）：
 {${summaryRule}"shots":[{"id":0,"description":"不超过35字的可见画面（场所+人物+动作/道具）","people":["人物"],"actions":["动作"],"setting":"室外白天/室外夜晚/室内办公室/室内暗室/会场/戏台"}]}
 要求：
 1. shots 请覆盖本次物理镜头列表中的每个编号 id；
-2. 若画面是“室内办公桌/台灯/递文件汇报”却听到人物聊遇袭或战况，description 与 setting 必须如实写“室内办公室/汇报”，绝不能写成“室外开枪遇袭”。`,
+2. 每条 shot 必须核对视频左上角黑框白字秒数水印与列表中 w/s/e 的秒数是否一致！只能描述确实发生在 s 到 e 这几秒画面里的场所、人物与动作，严禁将前一个或后一个镜头的文字顺延错位套到当前编号；
+3. 若画面是“室内办公桌/台灯/递文件汇报”却听到人物聊遇袭或战况，description 与 setting 必须如实写“室内办公室/汇报”，绝不能写成“室外开枪遇袭”。`,
     shotsInput.length?`本次需标注物理镜头（共 ${shotsInput.length} 个）：\n${JSON.stringify(shotsInput)}`:'',
     dialogueText?`参考对白：\n${dialogueText}`:'',
   ].filter(Boolean).join('\n\n');
@@ -278,7 +287,7 @@ async function analyzeChunkShots({chunk,totalChunks,scenesInChunk,dialogueInChun
       });
     }catch(error){
       if(error?.name!=='ModelJsonError'&&error?.constructor?.name!=='ModelJsonError')throw error;
-      if(batch.length<=12){
+      if(batch.length<=8){
         if(needSummary){
           return await requestChunkBatch({chunk,totalChunks,shotsBatch:[],dialogueSegs:dialogueInChunk,cleanBg,needSummary:true,b64,config,signal,chatImpl});
         }
@@ -291,16 +300,21 @@ async function analyzeChunkShots({chunk,totalChunks,scenesInChunk,dialogueInChun
     }
   }
 
-  // Pass raw dialogue segments array cleanly to sub-helper:
+  // Keep per-request shot batches compact (<=20) so descriptions stay locked to screen timestamps.
   const {summary,shots}=await (async()=>{
     const full=scenesInChunk;
-    if(full.length<=45){
+    const BATCH_MAX=20;
+    if(full.length<=BATCH_MAX){
       return await runBatch(full,true);
     }
-    const mid=Math.ceil(full.length/2);
-    const first=await runBatch(full.slice(0,mid),true);
-    const second=await runBatch(full.slice(mid),false);
-    return {summary:first.summary,shots:[...first.shots,...second.shots]};
+    let chunkSummary='';
+    const allShots=[];
+    for(let i=0;i<full.length;i+=BATCH_MAX){
+      const part=await runBatch(full.slice(i,i+BATCH_MAX),i===0);
+      if(!chunkSummary&&part.summary)chunkSummary=part.summary;
+      allShots.push(...(part.shots||[]));
+    }
+    return {summary:chunkSummary,shots:allShots};
   })();
 
   const shotMap=new Map();
@@ -325,7 +339,7 @@ async function indexSourceWithVideoChunks({source,fingerprint,analysis,backgroun
   if(!chunks?.length)throw new Error('未能准备视频分析切片。');
   const cleanBg=String(backgroundNotes||'').trim();
   const bgHash=cleanBg?sha1(cleanBg).slice(0,12):'';
-  const cacheKey=sha1([VIDEO_CHUNKS_VERSION,fingerprint,config.baseUrl,config.model,bgHash]);
+  const cacheKey=sha1([VIDEO_CHUNKS_VERSION,SCENE_CARDS_VERSION,fingerprint,config.baseUrl,config.model,bgHash]);
   const segs=analysis?.segments||[];
   let done=0;
   const chunkResults=await concurrent(chunks,async chunk=>{
