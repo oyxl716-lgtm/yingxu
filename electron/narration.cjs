@@ -53,6 +53,14 @@ function clauses(paragraph){
   if(prefix){if(out.length)out[out.length-1]+=prefix;else out.push(prefix);}
   return out;
 }
+function sentences(paragraph){
+  const out=[];
+  for(const part of String(paragraph||'').match(/[^。！？!?\n]+[。！？!?]*/g)||[]){
+    const clean=part.trim();
+    if(normalize(clean))out.push(clean);
+  }
+  return out;
+}
 const ENVELOPE_STEP=0.01;
 function envelopeFromFloat32(samples,sampleRate){
   const samplesPerBin=Math.max(1,Math.round(sampleRate*ENVELOPE_STEP));
@@ -192,17 +200,23 @@ function alignNarration(voice,script,envelope=null){
   const pars=paragraphs(script?.text),scriptText=pars.join('\n'),target=normalize(scriptText);
   const map=alignment(target,heard),units=[];
   if(map){
-    let offset=0;
-    for(const paragraph of pars)for(const text of clauses(paragraph)){
-      const count=normalize(text).length,indices=Array.from(map.slice(offset,offset+count)).filter(i=>i>=0);offset+=count;
-      if(!indices.length)continue;
-      units.push({text,scriptText:paragraph,first:indices[0],last:indices.at(-1)});
+    let offset=0,sentIdx=0;
+    for(const paragraph of pars){
+      const list=clauses(paragraph);
+      for(let ci=0;ci<list.length;ci++){
+        const text=list[ci];
+        const count=normalize(text).length,mappedSlice=Array.from(map.slice(offset,offset+count));offset+=count;
+        const indices=mappedSlice.filter(i=>i>=0);
+        if(!indices.length){if(/[。！？!?；;]$/.test(text)||ci===list.length-1)sentIdx++;continue;}
+        units.push({text,scriptText:paragraph,first:indices[0],last:indices.at(-1),sentenceId:sentIdx,exactCoverage:count?Number((indices.length/count).toFixed(4)):1});
+        if(/[。！？!?；;]$/.test(text)||ci===list.length-1)sentIdx++;
+      }
     }
   }else{
-    let offset=0;
+    let offset=0,sentIdx=0;
     for(const segment of voice.segments){
       const count=timedCharacters({duration:voice.duration,segments:[segment]}).length;
-      if(count)units.push({text:segment.text,scriptText:segment.text,first:offset,last:offset+count-1});
+      if(count)units.push({text:segment.text,scriptText:segment.text,first:offset,last:offset+count-1,sentenceId:sentIdx++,exactCoverage:0});
       offset+=count;
     }
   }
@@ -219,8 +233,15 @@ function alignNarration(voice,script,envelope=null){
     const boundary=next?refineBoundary(rawBoundary,last,next,nextSecondStart,smoothed,cursor/30+0.04,voice.duration):voice.duration;
     const end=i===units.length-1?frame(voice.duration):Math.min(frame(voice.duration),frame(boundary));
     if(end<=cursor){if(rows.length)rows.at(-1).text+=unit.text;continue;}
-    rows.push({id:crypto.randomUUID(),text:unit.text,scriptText:unit.scriptText,
+    const auditFlags=[];
+    if(map&&unit.exactCoverage<0.85)auditFlags.push('low_exact_character_coverage');
+    if(next&&smoothed?.smooth?.length&&/[。！？!?；;]$/.test(unit.text.trim())){
+      const cutBin=Math.min(smoothed.smooth.length-1,Math.max(0,Math.floor((end/30)/smoothed.step)));
+      if(smoothed.smooth[cutBin]>=0.03)auditFlags.push('no_silent_pause_near_end');
+    }
+    rows.push({id:crypto.randomUUID(),text:unit.text,scriptText:unit.scriptText,sentenceId:unit.sentenceId,
       voiceStart:cursor/30,voiceEnd:end/30,speechStart:first.start,speechEnd:last.end,
+      exactCoverage:unit.exactCoverage,...(auditFlags.length?{auditFlags}:{}),
       boundaryMethod:chars.slice(unit.first,unit.last+1).some(c=>c.estimated)?'segment-estimate':'word-aligned',
       scriptAligned:Boolean(map)});
     cursor=end;
@@ -257,4 +278,4 @@ function auditTimeline(project){
   if(errors.length)throw new Error(errors[0]+'，请重新自动匹配。');
   return {frames:total,narrationFrames:cursor,clauses:project.matches?.length||0,frameRate:30};
 }
-module.exports={paragraphs,normalize,timedCharacters,alignment,clauses,readWavEnvelope,decodeEnvelopeWithFfmpeg,refineBoundary,alignNarration,auditTimeline};
+module.exports={paragraphs,normalize,timedCharacters,alignment,clauses,sentences,readWavEnvelope,decodeEnvelopeWithFfmpeg,refineBoundary,alignNarration,auditTimeline};

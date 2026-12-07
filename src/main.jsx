@@ -177,6 +177,13 @@ function App(){
       if(p){const keep=selectedRef.current;accept(p,savedPath);if(p.clips.some(c=>c.id===keep))setSelected(keep);setDirty(true);notice(`已加载 ${getSources(p).length} 个原片视频`);}
     });
   };
+  const importSourceFolder=()=>{
+    if(currentTask?.running||exportState?.running){notice('当前项目有任务正在运行，请等待完成或取消后再调整原片；也可以点右上角「新建项目」并行处理其他片子。');return;}
+    return action('正在扫描并导入原片文件夹',async()=>{
+      const p=await api('addSourceFolder',projectRef.current);
+      if(p){const keep=selectedRef.current;accept(p,savedPath);if(p.clips.some(c=>c.id===keep))setSelected(keep);setDirty(true);notice(`已按集数加载 ${getSources(p).length} 个原片视频`);}
+    });
+  };
   const removeSourceFile=targetPath=>{
     if(currentTask?.running||exportState?.running){notice('当前项目有任务正在运行，请等待完成或取消后再移除原片。');return;}
     return action('正在移除原片',async()=>{
@@ -460,6 +467,7 @@ function App(){
       voiceRefreshKey={modal==='voice'?0:1}
       onDraftChange={text=>{agentDraftRef.current=text;}}
       onImportSource={explicitPaths=>importSources(explicitPaths)}
+      onImportSourceFolder={importSourceFolder}
       onRemoveSource={removeSourceFile}
       onReorderSource={reorderSourceFile}
       onProjectChange={p=>applyProjectUpdate(p,'change')}

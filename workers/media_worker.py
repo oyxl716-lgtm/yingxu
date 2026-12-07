@@ -496,6 +496,25 @@ def draft(req):
     segmented=audio=='story' or audio=='voice' and any(c.get('audioRole')=='original' for c in project['clips'])
     voice=jy.AudioMaterial(project['voice']['path']) if segmented and project.get('voice') else None
     if audio=='story':script.add_track(jy.TrackType.audio,'原片对白',absolute_index=1)
+    pending_video=None
+    pending_audio=None
+    clip_cfg=jy.ClipSettings(scale_x=sx,scale_y=sy,transform_x=tx,transform_y=ty) if has_clip_transform else None
+    def flush_video():
+        nonlocal pending_video
+        if not pending_video:return
+        pv=pending_video
+        vseg=jy.VideoSegment(pv['source'],jy.Timerange(pv['start_us'],pv['seg_dur']),
+            source_timerange=jy.Timerange(pv['source_us'],min(pv['v_dur'],pv['source'].duration-pv['source_us'])),
+            speed=None,volume=1 if audio=='source' else 0,clip_settings=clip_cfg)
+        vseg.uniform_scale=uniform
+        script.add_segment(vseg,'原片画面')
+        pending_video=None
+    def flush_audio():
+        nonlocal pending_audio
+        if not pending_audio:return
+        pa=pending_audio
+        script.add_segment(jy.AudioSegment(voice,jy.Timerange(pa['start_us'],pa['length']),source_timerange=jy.Timerange(pa['voice_us'],pa['length'])),'独立声音')
+        pending_audio=None
     try:
         for i,clip in enumerate(project['clips']):
             src_path,src_info,source=get_video_material(clip)
@@ -507,13 +526,29 @@ def draft(req):
             if source_us>=source.duration:source_us=max(0,source.duration-1)
             src_dur_us=min(round(src_frames*1e6/fps),source.duration-source_us)
             v_dur=seg_dur if frames==src_frames else src_dur_us
-            clip_cfg=jy.ClipSettings(scale_x=sx,scale_y=sy,transform_x=tx,transform_y=ty) if has_clip_transform else None
-            vseg=jy.VideoSegment(source,jy.Timerange(start_us,seg_dur),source_timerange=jy.Timerange(source_us,min(v_dur,source.duration-source_us)),
-                speed=None,volume=1 if audio=='source' else 0,clip_settings=clip_cfg)
-            vseg.uniform_scale=uniform
-            script.add_segment(vseg,'原片画面')
             original=clip.get('audioRole')=='original'
+            sent_id=clip.get('sentenceId')
+            can_merge_video=(
+                pending_video is not None and not original and not pending_video['original']
+                and sent_id is not None and pending_video['sentenceId']==sent_id
+                and os.path.normcase(os.path.normpath(pending_video['src_path']))==os.path.normcase(os.path.normpath(src_path))
+                and not pending_video['stretched'] and frames==src_frames
+                and pending_video['start_us']+pending_video['seg_dur']==start_us
+                and abs((pending_video['source_us']+pending_video['v_dur'])-source_us)<=35000
+                and pending_video['source_us']+pending_video['v_dur']+v_dur<=source.duration
+            )
+            if can_merge_video:
+                pending_video['seg_dur']+=seg_dur
+                pending_video['v_dur']+=v_dur
+            else:
+                flush_video()
+                pending_video=dict(
+                    source=source,src_path=src_path,start_us=start_us,seg_dur=seg_dur,
+                    source_us=source_us,v_dur=v_dur,original=original,
+                    sentenceId=sent_id,stretched=(frames!=src_frames)
+                )
             if audio=='story' and original and src_info.get('hasAudio'):
+                flush_audio()
                 media=dest/'素材';media.mkdir(exist_ok=True)
                 sound=media/f'原片对白-{i+1:03d}.wav'
                 subprocess.run([req['ffmpeg'],'-hide_banner','-loglevel','error','-y','-ss',str(clip['start']),
@@ -525,10 +560,19 @@ def draft(req):
             elif segmented and not original and voice:
                 voice_us=round(voice_frames*1e6/fps)
                 length=min(seg_dur,voice.duration-voice_us)
-                if length>0:script.add_segment(jy.AudioSegment(voice,jy.Timerange(start_us,length),source_timerange=jy.Timerange(voice_us,length)),'独立声音')
+                if length>0:
+                    if (pending_audio is not None
+                        and pending_audio['start_us']+pending_audio['length']==start_us
+                        and pending_audio['voice_us']+pending_audio['length']==voice_us):
+                        pending_audio['length']+=length
+                    else:
+                        flush_audio()
+                        pending_audio=dict(start_us=start_us,voice_us=voice_us,length=length)
             if not original:voice_frames+=frames
             cursor_frames+=frames;cursor=cursor_frames/fps
             emit('progress',progress=(i+1)/len(project['clips'])*.7,label=f'写入镜头 {i+1} / {len(project["clips"])}')
+        flush_video()
+        flush_audio()
         if audio=='voice' and not segmented and project.get('voice'):
             voice=jy.AudioMaterial(project['voice']['path'])
             length=min(us(cursor),voice.duration)
@@ -577,7 +621,30 @@ def draft(req):
             for seg in track['segments']:
                 t=seg['target_timerange'];assert t['start']>=end
                 end=t['start']+t['duration'];assert end<=us(cursor)+2
-        (dest/'使用说明.txt').write_text('画面和声音可继续编辑；黑条独立分轨。\n不包含字幕或开头花字。\n原片和配音引用原始路径，请勿移动。\n剪映新版对第三方草稿的兼容情况需在打开后确认。\n',encoding='utf-8-sig')
+        (dest/'使用说明.txt').write_text('画面和声音可继续编辑；黑条独立分轨。\n不包含字幕或开头花字；短字幕与证据表另附在同目录。\n原片和配音引用原始路径，请勿移动。\n剪映新版对第三方草稿的兼容情况需在打开后确认。\n',encoding='utf-8-sig')
+        def fmt_srt_time(sec):
+            ms=max(0,int(round(sec*1000)))
+            h,rem=divmod(ms,3600000);m,rem=divmod(rem,60000);s,ms=divmod(rem,1000)
+            return f'{h:02d}:{m:02d}:{s:02d},{ms:03d}'
+        import csv
+        match_by_id={m['id']:m for m in (project.get('matches') or []) if m.get('id')}
+        srt_lines=[];srt_idx=1;t_cur=0.0
+        csv_rows=[['序号','类型','原片文件','原片开始(s)','原片结束(s)','成片时长(s)','证据等级','时长方式','文案/台词']]
+        for idx_c,c in enumerate(project['clips'],1):
+            c_frames=c['durationFrames'] if isinstance(c.get('durationFrames'),int) and c['durationFrames']>0 else max(1,int((c['end']-c['start'])*fps+0.5))
+            c_dur=c_frames/fps
+            m_info=match_by_id.get(c.get('matchId')) if c.get('matchId') else None
+            text_line=(m_info.get('text') if m_info else c.get('label')) or ''
+            sp=c.get('sourcePath') or project['source']['path']
+            csv_rows.append([idx_c,'原画' if c.get('audioRole')=='original' else '旁白',Path(sp).name,f"{c['start']:.2f}",f"{c['end']:.2f}",f"{c_dur:.2f}",c.get('evidence') or ('direct' if c.get('audioRole')=='original' else ''),c.get('durationMethod') or ('slow' if c.get('speed') else 'normal'),text_line])
+            if c.get('audioRole')!='original' and text_line.strip():
+                srt_lines.append(f"{srt_idx}\n{fmt_srt_time(t_cur)} --> {fmt_srt_time(t_cur+c_dur)}\n{text_line.strip()}\n")
+                srt_idx+=1
+            t_cur+=c_dur
+        if srt_lines:
+            (dest/'短字幕.srt').write_text('\n'.join(srt_lines),encoding='utf-8-sig')
+        with (dest/'时间线核对表.csv').open('w',encoding='utf-8-sig',newline='') as f:
+            csv.writer(f).writerows(csv_rows)
         return dict(path=str(dest),id=draft_id,name=name,duration=cursor,clipCount=len(project['clips']))
     except Exception:
         # Only remove our newly created incomplete draft, never existing drafts.

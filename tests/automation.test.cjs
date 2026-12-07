@@ -310,6 +310,36 @@ test('editable Jianying draft preserves cuts, voice and black mask without any s
   }finally{await fs.rm(root,{recursive:true,force:true});}
 });
 
+test('Jianying draft merges contiguous same-sentence video & narration audio blocks and writes decoupled SRT/CSV',async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'yx-draft-merge-'));
+  try{
+    const ffmpeg=engine.findTool('ffmpeg');
+    const src=path.join(root,'ep01.mp4'),voice=path.join(root,'voice.wav');
+    await engine.run(ffmpeg,['-hide_banner','-loglevel','error','-y','-f','lavfi','-i','color=c=blue:s=320x180:d=8','-c:v','libx264','-pix_fmt','yuv420p',src]);
+    await engine.run(ffmpeg,['-hide_banner','-loglevel','error','-y','-f','lavfi','-i','sine=f=440:d=5','-ar','16000','-ac','1',voice]);
+    const p=engine.freshProject();
+    p.source=await engine.probe(src);p.voice=await engine.probe(voice);p.settings.audio='story';
+    p.matches=[
+      {id:'m1',text:'第一分句，',voiceStart:0,voiceEnd:2,speechStart:0,speechEnd:2,confirmed:true,selected:0,sentenceId:0,evidence:'direct',candidates:[{start:0,end:2}]},
+      {id:'m2',text:'第二分句。',voiceStart:2,voiceEnd:4,speechStart:2,speechEnd:4,confirmed:true,selected:0,sentenceId:0,evidence:'direct',candidates:[{start:2,end:4}]},
+      {id:'m3',text:'最后一句。',voiceStart:4,voiceEnd:5,speechStart:4,speechEnd:5,confirmed:true,selected:0,sentenceId:1,evidence:'related',candidates:[{start:5,end:6}]},
+    ];
+    p.clips=[
+      {id:'c1',start:0,end:2,label:'第一分句，',matchId:'m1',sentenceId:0,evidence:'direct',durationMethod:'normal'},
+      {id:'c2',start:2,end:4,label:'第二分句。',matchId:'m2',sentenceId:0,evidence:'direct',durationMethod:'normal'},
+      {id:'c3',start:5,end:6,label:'最后一句。',matchId:'m3',sentenceId:1,evidence:'related',durationMethod:'normal'},
+    ];
+    const draft=await automation.worker({action:'draft',project:engine.validateProject(p),folder:root,ffmpeg});
+    const data=JSON.parse(await fs.readFile(path.join(draft.path,'draft_content.json'),'utf8'));
+    assert.equal(data.tracks.find(t=>t.name==='原片画面').segments.length,2,'contiguous same-sentence clips should merge into 1 Jianying video block');
+    assert.equal(data.tracks.find(t=>t.name==='独立声音').segments.length,1,'all contiguous narration clips without original dialogue merge into 1 audio block');
+    const srt=await fs.readFile(path.join(draft.path,'短字幕.srt'),'utf8');
+    const csv=await fs.readFile(path.join(draft.path,'时间线核对表.csv'),'utf8');
+    assert.match(srt,/第一分句/);assert.match(srt,/第二分句/);
+    assert.match(csv,/direct/);assert.match(csv,/related/);
+  }finally{await fs.rm(root,{recursive:true,force:true});}
+});
+
 test('fractional sentence cuts use identical frame boundaries in MP4 and Jianying export',async()=>{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-frame-check-'));
   try{

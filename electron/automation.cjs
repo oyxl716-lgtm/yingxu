@@ -543,14 +543,19 @@ function buildTimeline(project,matches){
     const segFrames=Math.max(1,boundMaxFrames-boundMinFrames);
     const first=Math.max(boundMinFrames,Math.min(boundMaxFrames-Math.min(remaining,segFrames),Math.round(cand.start*30)))/30;
     const explicitSpeed=Number.isFinite(cand.speed)&&cand.speed>=0.5&&cand.speed<0.999?cand.speed:null;
+    const evidence=['direct','related','missing'].includes(row.evidence)?row.evidence:(cand.method==='fallback'||row.review?.index===-1?'missing':(row.weak?'related':'direct'));
+    const clipMeta={
+      ...(Number.isInteger(row.sentenceId)?{sentenceId:row.sentenceId}:{}),
+      evidence,
+    };
     if(explicitSpeed&&Number.isInteger(cand.durationFrames)&&cand.durationFrames>0){
       const srcFrames=Math.max(1,Math.min(segFrames,Math.round((cand.end-cand.start)*30)));
       const speedVal=Number((srcFrames/cand.durationFrames).toFixed(4));
       clips.push({
         id:engine.id(),start:first,end:Math.min(boundEnd,first+srcFrames/30),
         durationFrames:cand.durationFrames,
-        ...(Math.abs(speedVal-1)>1e-3?{speed:speedVal}:{}),
-        label:row.text.slice(0,20),...(candidateSrc?{sourcePath:candidateSrc.path}:{}),matchId:row.id,weak:row.weak===true
+        ...(Math.abs(speedVal-1)>1e-3?{speed:speedVal,durationMethod:'slow'}:{durationMethod:'normal'}),
+        label:row.text.slice(0,20),...(candidateSrc?{sourcePath:candidateSrc.path}:{}),matchId:row.id,weak:row.weak===true,...clipMeta
       });
       if(clips.length>500)throw new Error('生成的片段超过 500 段，请缩短配音。');
       return;
@@ -561,7 +566,7 @@ function buildTimeline(project,matches){
       const frames=Math.min(remaining,Math.floor((boundEnd-source)*30+1e-6));
       if(frames<=0)throw new Error('选中的画面超出原片范围。');
       const length=frames/30;
-      clips.push({id:engine.id(),start:source,end:source+length,label:row.text.slice(0,20),...(candidateSrc?{sourcePath:candidateSrc.path}:{}),matchId:row.id,weak:row.weak===true});
+      clips.push({id:engine.id(),start:source,end:source+length,durationMethod:Array.isArray(row.segments)&&row.segments.length>=2?'stitch':'normal',label:row.text.slice(0,20),...(candidateSrc?{sourcePath:candidateSrc.path}:{}),matchId:row.id,weak:row.weak===true,...clipMeta});
       if(clips.length>500)throw new Error('生成的片段超过 500 段，请缩短配音。');
       remaining-=frames;source=first;
     }

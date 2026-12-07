@@ -452,3 +452,51 @@ test('pronoun inheritance, threat cutaways, controlled shot reuse, and dark-room
   assert.ok(rows[2].candidates[0].start>=920&&rows[2].candidates[0].start<932,'cutaway comma clause returning to 苏加诺 must stay at 923s instead of dragging into 638s dark room');
   assert.ok(rows[3].candidates[0].start>=920&&rows[3].candidates[0].start<932,'controlled reuse must keep matching Suharno conference shot rather than jumping to unrelated room');
 });
+
+test('sentence-first continuity, action-prop guard, and 41-episode coarse filtering work end-to-end',async t=>{
+  const engine=require('../electron/engine.cjs');
+  const {hasSubjectSubstituteContradiction,selectRelevantSourceIndices}=require('../electron/event-planner.cjs');
+
+  // 1. Action-prop contradiction catches phone/oral report replacing physical action
+  assert.equal(hasSubjectSubstituteContradiction('他低头看表确认时间。','办公室里人在电话里口头提及时间'),true);
+  assert.equal(hasSubjectSubstituteContradiction('他低头看表确认时间。','画面中男子低头看手表指针'),false);
+
+  // 2. Sentence-first continuity preserves continuous playback across internal drama cut
+  const scenes=[
+    {id:0,start:100,end:103,people:['周恩来'],setting:'会场',description:'周恩来特写'},
+    {id:1,start:103,end:107,people:['周恩来','陈毅'],setting:'会场',description:'双人近景交谈'},
+    {id:2,start:125,end:130,people:['周恩来'],setting:'会场',description:'另一处发言'}
+  ];
+  const para='会议室内气氛紧张，周恩来冷静分析着当前的局势，随后起身向众人表态。';
+  const rows=[
+    {id:'m0',text:'会议室内气氛紧张，',scriptText:para,sentenceId:0,voiceStart:0,voiceEnd:2,selected:0,confirmed:true,review:{index:0,reason:'周恩来'},candidates:[{start:100,end:102,method:'semantic'}]},
+    {id:'m1',text:'周恩来冷静分析着当前的局势，',scriptText:para,sentenceId:0,voiceStart:2,voiceEnd:4.5,selected:0,confirmed:true,review:{index:0,reason:'周恩来另一段'},candidates:[{start:125,end:127.5,method:'semantic'}]},
+    {id:'m2',text:'随后起身向众人表态。',scriptText:para,sentenceId:0,voiceStart:4.5,voiceEnd:6.5,selected:0,confirmed:true,review:{index:0,reason:'周恩来表态'},candidates:[{start:127.5,end:129.5,method:'semantic'}]},
+  ];
+  const p={...engine.freshProject(),source:{path:path.resolve('src.mp4'),duration:200},voice:{path:path.resolve('v.wav'),duration:6.5},script:{text:para}};
+  stabilizeMatches(p,rows,scenes,[]);
+  // m0 sets Zhou Enlai -> m1 mentions Zhou Enlai -> same character inside continuous scene should flow smoothly on 102s rather than fragmenting to 125s!
+  assert.ok(Math.abs(rows[1].candidates[0].start-102)<0.05,'comma clause continuing same subject should play continuously across cut');
+  assert.ok(Math.abs(rows[2].candidates[0].start-104.5)<0.05,'third clause of same sentence should stay continuous');
+
+  // 3. 41-episode coarse filtering picks relevant episodes without indexing all 41
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'yx-41ep-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const virtualEntries=Array.from({length:41},(_,i)=>({
+    index:i,
+    offset:i*1000,
+    end:(i+1)*1000,
+    source:{path:path.join(root,`ep${String(i+1).padStart(2,'0')}.mp4`),name:`ep${i+1}.mp4`,duration:1000},
+  }));
+  const multiProj={
+    script:{text:'万隆会议开幕当天，代表们争论不休，周恩来力挽狂澜。'},
+    analysis:{source:{segments:[
+      {sourceIndex:5,start:5100,end:5110,text:'万隆会议开幕当天大家争论不休'},
+      {sourceIndex:18,start:18200,end:18210,text:'周恩来力挽狂澜稳定了会场'},
+      {sourceIndex:37,start:37100,end:37110,text:'代表们最终握手签署了公报'},
+    ]}},
+  };
+  const selected=await selectRelevantSourceIndices(virtualEntries,multiProj,null,root,{rows:[{text:'万隆会议开幕当天'}],anchorBrackets:[{start:37095,end:37120}]});
+  assert.ok(selected.has(5)&&selected.has(18)&&selected.has(37),'41-episode filter must retain ASR & anchor matched episodes');
+  assert.ok(selected.size<=15,'41-episode filter must shortlist instead of indexing all 41 episodes');
+});

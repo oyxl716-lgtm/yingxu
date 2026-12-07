@@ -876,7 +876,7 @@ const calls={
     let added=0;
     for(const file of files){
       if(existing.some(s=>samePath(s.path,file)))continue;
-      if(existing.length>=50)throw new Error('最多支持上传 50 个原片视频。');
+      if(existing.length>=100)throw new Error('最多支持上传 100 个原片视频。');
       const probed=await engine.probe(file);
       if(probed.kind!=='video')throw new Error('请选择视频文件。');
       existing.push(probed);
@@ -890,6 +890,38 @@ const calls={
       p.clips=[{id:engine.id(),start:0,end:Math.min(15,p.source.duration),label:'片段 01',...(p.sources.length>1?{sourcePath:p.source.path}:{})}];
     }
     if(p.name==='未命名项目'&&p.source)p.name=path.parse(p.source.name).name+(p.sources.length>1?` 等${p.sources.length}片`:'');
+    return hydrate(p);
+  },
+  async addSourceFolder(current,explicitFolder){
+    let folder=typeof explicitFolder==='string'&&explicitFolder?explicitFolder:null;
+    if(!folder){
+      const result=await dialog.showOpenDialog(win,{title:'选择包含多个原片视频的文件夹（按集数顺序导入）',properties:['openDirectory']});
+      if(result.canceled||!result.filePaths?.[0])return null;
+      folder=result.filePaths[0];
+    }
+    const entries=(await fs.readdir(folder,{withFileTypes:true})).filter(d=>d.isFile()&&!d.name.startsWith('~$')&&!d.name.startsWith('.'));
+    const videoFiles=entries
+      .map(d=>path.join(folder,d.name))
+      .filter(f=>engine.VIDEO.includes(path.extname(f).toLowerCase()))
+      .sort((a,b)=>path.basename(a).localeCompare(path.basename(b),'zh-Hans-CN',{numeric:true}));
+    if(!videoFiles.length)throw new Error('所选文件夹中没有找到支持的视频文件。');
+    const p=engine.validateProject(current);
+    const existing=normalizeSourceListForProject(p);
+    const pending=videoFiles.filter(f=>!existing.some(s=>samePath(s.path,f))).slice(0,Math.max(0,100-existing.length));
+    if(!pending.length)return hydrate(p);
+    const probed=await concurrent(pending,async f=>{
+      const info=await engine.probe(f);
+      if(info.kind!=='video')return null;
+      return info;
+    },{state:{limit:6},maxWorkers:6});
+    for(const item of probed)if(item)existing.push(item);
+    p.sources=existing;
+    p.source=existing[0]||null;
+    delete p.matches;
+    if(!p.clips.length&&p.source){
+      p.clips=[{id:engine.id(),start:0,end:Math.min(15,p.source.duration),label:'片段 01',...(p.sources.length>1?{sourcePath:p.source.path}:{})}];
+    }
+    if(p.name==='未命名项目'&&p.source)p.name=path.basename(folder);
     return hydrate(p);
   },
   async removeSource(current,targetPath){

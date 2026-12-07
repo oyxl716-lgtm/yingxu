@@ -13,7 +13,7 @@ const WORD_COUNT_OPTIONS=[
 
 const scriptKeyOf=text=>{const s=String(text||'').trim();return `${s.length}:${s.slice(0,40)}:${s.slice(-40)}`;};
 
-export default function InspirationAgent({api,native,project,active=true,resetSeq=0,modelRefreshKey=1,voiceRefreshKey=1,onDraftChange,onImportSource,onRemoveSource,onReorderSource,onProjectChange,onCompleteMatch,runTool,job,onDismissJob,notify,onOpenModelConfig,onOpenVoiceStudio}){
+export default function InspirationAgent({api,native,project,active=true,resetSeq=0,modelRefreshKey=1,voiceRefreshKey=1,onDraftChange,onImportSource,onImportSourceFolder,onRemoveSource,onReorderSource,onProjectChange,onCompleteMatch,runTool,job,onDismissJob,notify,onOpenModelConfig,onOpenVoiceStudio}){
   const [modelConfig,setModelConfig]=useState({baseUrl:'',model:'',hasKey:false,chatModels:[],chat:{baseUrl:'',model:'',hasKey:false}});
   const [promptState,setPromptState]=useState({selectedId:'',wordCount:'1800-2500',customWordCount:1800,presets:[]});
   const [promptName,setPromptName]=useState('');
@@ -421,6 +421,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
             <div className="agent-source-actions">
               <button type="button" className={`button secondary compact-btn ${backgroundNotes.trim()?'has-notes':''}`} onClick={()=>setShowBgBox(v=>!v)} disabled={disabled} title="可选补充人物名单、身份关系或前情提要，帮助看片与索引更精准识别人名与场景">人物/背景{backgroundNotes.trim()?' · 已填':''}</button>
               <button className="button secondary compact-btn" onClick={()=>onImportSource()} disabled={!native||disabled} title="支持多选或分批添加多个原片视频"><FolderOpen size={14}/>{sources.length?'添加视频':'上传原片'}</button>
+              {onImportSourceFolder&&<button className="button secondary compact-btn" onClick={()=>onImportSourceFolder()} disabled={!native||disabled} title="直接选择一个存放整季多集原片的文件夹（支持最多 100 集）"><FolderOpen size={14}/>导入文件夹</button>}
               {agentMode==='chat'&&<>
                 <label className="studio-checkbox compact-check" title="提取原片真实人声对白时间轴">
                   <input type="checkbox" checked={recognizeFirst} onChange={e=>setRecognizeFirst(e.target.checked)} disabled={disabled}/>

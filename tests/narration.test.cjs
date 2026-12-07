@@ -62,3 +62,17 @@ test('acoustic valley refinement prevents cutting mid-syllable when word end tim
     assert.ok(env.rms[cutBin]<0.02,`expected quiet RMS at cut bin, got ${env.rms[cutBin]}`);
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
+
+test('alignNarration tags sentenceId, exactCoverage, auditFlags and exposes sentences()',()=>{
+  assert.deepEqual(n.sentences('第一句，有逗号。第二句？\n第三句！'),['第一句，有逗号。','第二句？','第三句！']);
+  const voice={path:path.resolve('v.wav'),duration:6,segments:[
+    {start:0,end:2,text:'首先来到这里',words:[{start:0,end:2,text:'首先来到这里'}]},
+    {start:2,end:4,text:'其次走进大厅',words:[{start:2,end:4,text:'其次走进大厅'}]},
+    {start:4,end:6,text:'乱七八糟',words:[{start:4,end:6,text:'乱七八糟'}]}
+  ]};
+  const rows=n.alignNarration(voice,{text:'首先来到这里，其次走进大厅。\n完全不搭的一句话。'});
+  assert.equal(rows[0].sentenceId,rows[1].sentenceId,'comma clauses inside one sentence share sentenceId');
+  assert.notEqual(rows[1].sentenceId,rows[2].sentenceId,'next full sentence increments sentenceId');
+  assert.equal(rows[0].exactCoverage,1);
+  assert.ok(rows[2].auditFlags?.includes('low_exact_character_coverage'));
+});

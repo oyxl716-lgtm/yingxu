@@ -119,7 +119,7 @@ function validateProject(input) {
   const p=freshProject();p.id=typeof input.id==='string'?input.id:id();
   p.name=String(input.name||'未命名项目').slice(0,120);
   if(Array.isArray(input.sources)&&input.sources.length) {
-    if(input.sources.length>50) throw new Error('原片数量过多（最多 50 个视频）。');
+    if(input.sources.length>100) throw new Error('原片数量过多（最多 100 个视频）。');
     const seen=new Set();
     for(const rawSource of input.sources) {
       const cleaned=cleanMediaItem(rawSource);
@@ -144,7 +144,7 @@ function validateProject(input) {
     const sourcePath=c.sourcePath&&p.sources.some(s=>samePath(s.path,c.sourcePath))?clipSource(p,c).path:undefined;
     const durationFrames=Number.isInteger(c.durationFrames)&&c.durationFrames>0?c.durationFrames:undefined;
     const speed=Number.isFinite(c.speed)&&c.speed>=0.5&&c.speed<=2&&Math.abs(c.speed-1)>1e-3?Number(c.speed.toFixed(4)):undefined;
-    return {id:typeof c.id==='string'?c.id:id(),start:c.start,end:c.end,label:String(c.label||'画面片段').slice(0,100),...(sourcePath?{sourcePath}:{}),...(c.audioRole==='original'?{audioRole:'original'}:{}),...(c.matchId?{matchId:String(c.matchId).slice(0,100),weak:c.weak===true}:{}),...(durationFrames?{durationFrames}:{}),...(speed?{speed}:{})};
+    return {id:typeof c.id==='string'?c.id:id(),start:c.start,end:c.end,label:String(c.label||'画面片段').slice(0,100),...(sourcePath?{sourcePath}:{}),...(c.audioRole==='original'?{audioRole:'original'}:{}),...(c.matchId?{matchId:String(c.matchId).slice(0,100),weak:c.weak===true}:{}),...(Number.isInteger(c.sentenceId)?{sentenceId:c.sentenceId}:{}),...(['direct','related','missing'].includes(c.evidence)?{evidence:c.evidence}:{}),...(['normal','stitch','slow'].includes(c.durationMethod)?{durationMethod:c.durationMethod}:{}),...(durationFrames?{durationFrames}:{}),...(speed?{speed}:{})};
   });
   const clampScale=(v,fallback=100)=>Math.max(10,Math.min(500,Math.round(Number(v)||fallback)));
   const clampPos=v=>{const n=Math.round(Number(v));return Number.isFinite(n)?Math.max(-4000,Math.min(4000,n)):0;};
@@ -182,7 +182,7 @@ function validateProject(input) {
         model:String(input.analysis.sourceIndex.model||'').slice(0,120),
         createdAt:Number(input.analysis.sourceIndex.createdAt)||Date.now(),
         ...(typeof input.analysis.sourceIndex.overview==='string'&&input.analysis.sourceIndex.overview.trim()?{overview:input.analysis.sourceIndex.overview.slice(0,24000)}:{}),
-        ...(Array.isArray(input.analysis.sourceIndex.sources)?{sources:input.analysis.sourceIndex.sources.slice(0,50).filter(s=>s&&typeof s.path==='string').map(s=>({
+        ...(Array.isArray(input.analysis.sourceIndex.sources)?{sources:input.analysis.sourceIndex.sources.slice(0,100).filter(s=>s&&typeof s.path==='string').map(s=>({
           path:String(s.path),
           name:String(s.name||path.basename(s.path)).slice(0,160),
           duration:Number(s.duration)||0,
@@ -246,6 +246,10 @@ function validateProject(input) {
         })
           .map(c=>({start:c.start,end:c.end,text:String(c.text||'').slice(0,4000),score:Math.max(0,Math.min(1,Number(c.score)||0)),method:['visual-index','semantic','fallback'].includes(c.method)?c.method:'dialogue',...(c.sourcePath&&p.sources.some(s=>samePath(s.path,c.sourcePath))?{sourcePath:clipSource(p,c).path,sourceName:clipSource(p,c).name}:{})})),
         selected:Number.isInteger(r.selected)&&r.selected>=0&&r.selected<4?r.selected:0,confirmed:r.confirmed===true,
+        ...(Number.isInteger(r.sentenceId)?{sentenceId:r.sentenceId}:{}),
+        ...(['direct','related','missing'].includes(r.evidence)?{evidence:r.evidence}:{}),
+        ...(Number.isFinite(r.exactCoverage)?{exactCoverage:Math.max(0,Math.min(1,Number(r.exactCoverage)))}:{}),
+        ...(Array.isArray(r.auditFlags)&&r.auditFlags.length?{auditFlags:r.auditFlags.slice(0,6).map(v=>String(v).slice(0,60))}:{}),
         ...(Array.isArray(r.segments)&&r.segments.length?{segments:r.segments.slice(0,2).filter(sg=>Number.isFinite(sg?.start)&&Number.isFinite(sg?.end)&&sg.end>sg.start).map(sg=>({start:sg.start,end:sg.end,...(Number.isInteger(sg.durationFrames)&&sg.durationFrames>0?{durationFrames:sg.durationFrames}:{}),...(Number.isFinite(sg.speed)&&sg.speed>=0.5&&sg.speed<=2?{speed:Number(sg.speed.toFixed(4))}:{}),...(typeof sg.sourcePath==='string'?{sourcePath:sg.sourcePath}:{})}))}:{}),
         weak:r.weak===true,review:r.review?{index:Number(r.review.index),reason:String(r.review.reason||'').slice(0,1000)}:null}));
   }
@@ -258,7 +262,7 @@ async function importFolder(folder) {
   const textFiles=files.filter(f=>TEXT.includes(path.extname(f).toLowerCase()));
   if(!videoFiles.length) throw new Error('此文件夹中没有找到视频。请选择直接存放原片的文件夹。');
   const p=freshProject();p.name=path.basename(folder);
-  p.sources=await Promise.all(videoFiles.slice(0,50).map(f=>probe(f)));
+  p.sources=await Promise.all(videoFiles.slice(0,100).map(f=>probe(f)));
   p.source=p.sources[0];
   if(audioFiles.length) p.voice=await probe(audioFiles.find(f=>/配音|旁白/.test(f))||audioFiles[0]);
   if(textFiles.length) p.script=await readScript(textFiles.find(f=>path.extname(f)==='.docx')||textFiles[0]);
