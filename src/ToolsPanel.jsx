@@ -117,7 +117,7 @@ export default function ToolsPanel({api,project,onChange,onPreview,onComplete,re
     {job&&<div className="tool-job"><div>{job.running?<LoaderCircle size={15} className="spin"/>:job.error?<AlertCircle size={15}/>:<CheckCircle2 size={15}/>}<span>{job.label}</span><small>{Math.round((job.progress||0)*100)}%</small>{job.running&&<button onClick={()=>api('cancelTool')}>取消任务</button>}</div><div className="progress-track"><span style={{width:`${(job.progress||0)*100}%`}}/></div></div>}
     <div className="update-bar">
       <div className="update-meta">
-        <strong>软件更新 · v{updateState?.currentVersion||'0.6.2'}</strong>
+        <strong>软件更新 · v{updateState?.currentVersion||'0.6.3'}</strong>
         {updateState?.message&&<span>{updateState.message}</span>}
       </div>
       <div className="update-actions">
