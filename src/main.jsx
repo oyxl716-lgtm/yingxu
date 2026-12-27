@@ -1,4 +1,4 @@
-import React,{useState,useEffect,useRef,useCallback} from 'react';
+import React,{useState,useEffect,useLayoutEffect,useRef,useCallback,useMemo} from 'react';
 import {createRoot} from 'react-dom/client';
 import {Clapperboard,Film,FolderOpen,Save,ArrowUpRight,Plus,Play,Pause,ChevronLeft,ChevronRight,
   Volume2,VolumeX,Music2,FileText,SlidersHorizontal,Settings2,Layers3,Check,CheckCircle2,
@@ -12,6 +12,7 @@ import InspirationAgent from './InspirationAgent.jsx';
 import VoiceStudio from './VoiceStudio.jsx';
 import {editTimeline} from './timeline.mjs';
 import {audioPlan,clipTimelineDuration} from '../shared/audio-plan.mjs';
+import {continuousCut,nextPreviewCut,prepareVideo,seekPreparedVideo,preparedVideoReady} from './preview-buffer.mjs';
 
 const native=Boolean(window.yingxu);
 const api=async(name,...args)=>{
@@ -77,19 +78,49 @@ function App(){
   const history=useRef({undo:[],redo:[]}),[historyTick,setHistoryTick]=useState(0),[replaceClipId,setReplaceClipId]=useState(null);
   const [previewSourcePath,setPreviewSourcePath]=useState('');
   const player=useRef(null),voicePlayer=useRef(null),stage=useRef(null),projectRef=useRef(project),selectedRef=useRef(selected),modeRef=useRef(mode),savedPathRef=useRef(savedPath),toastTimer=useRef(null),audition=useRef(false),pendingVideoRef=useRef(null);
+  const videoSlots=useRef([null,null]),activeSlot=useRef(0),preparedCut=useRef(null),pendingCut=useRef(null),mutedRef=useRef(muted);
+  const attachVideo0=useCallback(el=>{videoSlots.current[0]=el;if(activeSlot.current===0)player.current=el;if(el)el.dataset.active=String(activeSlot.current===0);},[]);
+  const attachVideo1=useCallback(el=>{videoSlots.current[1]=el;if(activeSlot.current===1)player.current=el;if(el)el.dataset.active=String(activeSlot.current===1);},[]);
   const clips=project?.clips||[],clip=clips.find(c=>c.id===selected),clipIndex=clips.findIndex(c=>c.id===selected);
   const sources=getSources(project);
   const exportedVideo=project?.lastExport?.available?project.lastExport:null;
   const activeVideoSource=mode==='export'&&exportedVideo?exportedVideo:(mode==='timeline'?clipSource(project,clip):(sources.find(s=>s.path===previewSourcePath)||project?.source||null));
   const total=clips.reduce((sum,c)=>sum+clipTimelineDuration(c),0),offset=clips.slice(0,Math.max(0,clipIndex)).reduce((sum,c)=>sum+clipTimelineDuration(c),0);
   const voiceMode=['voice','story'].includes(project?.settings.audio);
-  const soundPlan=project?audioPlan(project):[];
+  const soundPlan=useMemo(()=>project?audioPlan(project):[],[project?.clips,project?.settings.audio]);
+  const soundPlanRef=useRef(soundPlan);soundPlanRef.current=soundPlan;
   const clipSpeed=clip?((clip.end-clip.start)/(clipTimelineDuration(clip)||1)):1;
   const timelineTime=mode==='timeline'&&playing&&voiceMode?Math.min(total,voiceTime):(clip?Math.min(total,Math.max(offset,offset+(sourceTime-clip.start)/(clipSpeed||1))):0);
-  projectRef.current=project;selectedRef.current=selected;modeRef.current=mode;savedPathRef.current=savedPath;
+  projectRef.current=project;selectedRef.current=selected;modeRef.current=mode;savedPathRef.current=savedPath;mutedRef.current=muted;
   const notice=useCallback((text,type='info')=>{clearTimeout(toastTimer.current);setToast({text,type});toastTimer.current=setTimeout(()=>setToast(null),type==='error'?9000:4500);},[]);
+  const clipMuted=(p,c)=>mutedRef.current||(modeRef.current==='timeline'&&p?.settings.audio!=='source'&&!(p?.settings.audio==='story'&&c?.audioRole==='original'));
+  // The active element owns its source imperatively. Swapping to a prepared
+  // decoder must not cause React to assign src again and discard the buffer.
+  useLayoutEffect(()=>{
+    const video=player.current,url=activeVideoSource?.url;if(workspace!=='editor'||!video||!url)return;
+    if(video.getAttribute('src')!==url){video.setAttribute('poster',activeVideoSource?.posterUrl||'');video.preload='auto';video.setAttribute('src',url);}
+    video.muted=clipMuted(project,clip);
+  },[workspace,activeVideoSource?.url,mode,selected,muted,project?.settings.audio]);
+  useEffect(()=>{
+    if(workspace!=='editor'||mode!=='timeline'){preparedCut.current=null;pendingCut.current=null;return;}
+    const target=nextPreviewCut(project,selected),slot=1-activeSlot.current,video=videoSlots.current[slot];
+    if(!target||!video){preparedCut.current=null;return;}
+    const old=preparedCut.current;
+    if(old?.slot===slot&&old.url===target.url&&old.time===target.time)return;
+    preparedCut.current={...target,slot};prepareVideo(video,preparedCut.current);
+  },[workspace,mode,selected,project?.clips]);
+  const swapPrepared=(p,next,time)=>{
+    const target=preparedCut.current,slot=1-activeSlot.current,video=videoSlots.current[slot],old=player.current,url=clipSource(p,next)?.url;
+    if(!preparedVideoReady(video,target,url,time)||target.slot!==slot)return false;
+    preparedCut.current=null;pendingVideoRef.current=null;pendingCut.current=null;
+    // Change ownership before pause events from the old element are delivered.
+    activeSlot.current=slot;player.current=video;video.dataset.active='true';video.muted=clipMuted(p,next);
+    if(old){old.dataset.active='false';old.muted=true;old.pause();}
+    video.play().catch(()=>notice('此视频格式无法直接播放，可尝试 MP4（H.264）文件。','error'));
+    return true;
+  };
   const change=fn=>{const old=projectRef.current,next=typeof fn==='function'?fn(old):fn;if(next===old)return;history.current.undo.push(old);if(history.current.undo.length>40)history.current.undo.shift();history.current.redo=[];projectRef.current=next;setProject(next);setHistoryTick(n=>n+1);setDirty(true);};
-  const accept=(p,path=null)=>{setRename(false);history.current={undo:[],redo:[]};setHistoryTick(n=>n+1);player.current?.pause();voicePlayer.current?.pause();setPlaying(false);setIsVoicePlaying(false);projectRef.current=p;setProject(p);setSelected(p.clips[0]?.id||null);setMode('timeline');setDirty(false);setSavedPath(path);setSavedAt(null);setSourceTime(p.clips[0]?.start||0);};
+  const accept=(p,path=null)=>{pendingCut.current=null;pendingVideoRef.current=null;preparedCut.current=null;setRename(false);history.current={undo:[],redo:[]};setHistoryTick(n=>n+1);player.current?.pause();voicePlayer.current?.pause();setPlaying(false);setIsVoicePlaying(false);projectRef.current=p;setProject(p);setSelected(p.clips[0]?.id||null);setMode('timeline');setDirty(false);setSavedPath(path);setSavedAt(null);setSourceTime(p.clips[0]?.start||0);};
   const action=async(label,fn)=>{setBusy(label);try{return await fn();}catch(e){notice(e.message,'error');}finally{setBusy('');}};
   useEffect(()=>{
     let cancelled=false;
@@ -252,9 +283,11 @@ function App(){
     const prevSrc=modeRef.current==='timeline'?clipSource(p,prevClip):(list.find(s=>s.path===previewSourcePath)||p?.source);
     const nextSrc=clipSource(p,c);
     const switchingVideo=Boolean(nextSrc?.url&&prevSrc?.url&&nextSrc.url!==prevSrc.url);
-    selectedRef.current=c.id;setSelected(c.id);
+    selectedRef.current=c.id;setSelected(c.id);if(!autoplay)pendingCut.current=null;
     if(player.current){
-      if(switchingVideo){
+      if(autoplay&&swapPrepared(p,c,c.start)){
+        // Already decoded by the standby element.
+      }else if(switchingVideo){
         pendingVideoRef.current={time:c.start,play:autoplay};
       }else{
         player.current.currentTime=c.start;
@@ -266,58 +299,83 @@ function App(){
   };
   const togglePlay=()=>{
     if(!player.current||!project?.source)return;
-    if(playing){player.current.pause();voicePlayer.current?.pause();return;}
+    if(playing){pendingCut.current=null;if(pendingVideoRef.current)pendingVideoRef.current.play=false;player.current.pause();voicePlayer.current?.pause();setPlaying(false);return;}
     if(mode==='timeline'&&!clip){notice('请先添加画面片段');return;}
-    if(mode==='timeline'&&clip&&(player.current.currentTime<clip.start||player.current.currentTime>=clip.end-.03))player.current.currentTime=clip.start;
+    if(mode==='timeline'&&clip&&(player.current.currentTime<clip.start-.04||player.current.currentTime>=clip.end-.03))player.current.currentTime=clip.start;
     audition.current=false;
     player.current.play().catch(()=>notice('此视频格式无法直接播放，可尝试 MP4（H.264）文件。','error'));
-    if(mode==='timeline'&&voiceMode&&voicePlayer.current){const part=soundPlan[clipIndex],local=player.current.currentTime-clip.start;voicePlayer.current.currentTime=part.voiceStart+local;setVoiceTime(part.start+local);if(part.kind==='voice')voicePlayer.current.play().catch(()=>{});else voicePlayer.current.pause();}
+    if(mode==='timeline'&&voiceMode&&voicePlayer.current){const part=soundPlan[clipIndex],local=Math.max(0,(player.current.currentTime-clip.start)/(part.speed||1));voicePlayer.current.currentTime=part.voiceStart+local;setVoiceTime(part.start+local);if(part.kind==='voice')voicePlayer.current.play().catch(()=>{});else voicePlayer.current.pause();}
   };
-  const updateTime=()=>{
+  const updateTime=(paint=true)=>{
     const video=player.current;if(!video)return;
     if(modeRef.current==='timeline'&&['voice','story'].includes(projectRef.current?.settings.audio)&&!video.paused&&!audition.current)return;
-    setSourceTime(video.currentTime);
+    if(paint)setSourceTime(video.currentTime);
     if(modeRef.current!=='timeline'||video.paused)return;
     const list=projectRef.current?.clips||[],i=list.findIndex(c=>c.id===selectedRef.current),c=list[i];
     if(c&&video.currentTime>=c.end-.015){
-      if(list[i+1])goClip(list[i+1].id,true);
+      if(list[i+1]){
+        const next=list[i+1],p=projectRef.current;
+        const src=clipSource(p,c),nextSrc=clipSource(p,next);
+        if(src?.path===nextSrc?.path&&Math.abs(c.end-next.start)<.034){selectedRef.current=next.id;setSelected(next.id);}
+        else goClip(next.id,true);
+      }
       else{video.pause();voicePlayer.current?.pause();video.currentTime=c.end;setSourceTime(c.end);}
     }
   };
+  useEffect(()=>{
+    if(!playing||mode!=='timeline'||['voice','story'].includes(project?.settings.audio))return;
+    let request,lastPaint=0;
+    const tick=now=>{const paint=now-lastPaint>45;if(paint)lastPaint=now;updateTime(paint);request=requestAnimationFrame(tick);};
+    request=requestAnimationFrame(tick);return()=>cancelAnimationFrame(request);
+  },[playing,mode,project?.settings.audio,workspace]);
   useEffect(()=>{
     if(!playing||mode!=='timeline'||!['voice','story'].includes(project?.settings.audio))return;
     let request,lastPaint=0;
     const tick=now=>{
       const video=player.current,audio=voicePlayer.current,p=projectRef.current;
       if(!video||!audio||audition.current)return;
-      const plan=audioPlan(p),i=plan.findIndex(c=>c.clipId===selectedRef.current),part=plan[i];
+      const plan=soundPlanRef.current,i=plan.findIndex(c=>c.clipId===selectedRef.current),part=plan[i];
       if(!part)return;
+      if(pendingCut.current){
+        // A buffer miss must not allow the narration to advance while decoding.
+        if(pendingVideoRef.current||video.seeking||video.readyState<2){if(now-pendingCut.current.startedAt>8000){pendingCut.current=null;if(pendingVideoRef.current)pendingVideoRef.current.play=false;audio.pause();video.pause();setPlaying(false);notice('下一镜头缓冲超时，请点击播放重试。','error');return;}request=requestAnimationFrame(tick);return;}
+        pendingCut.current=null;if(video.paused)video.play().catch(()=>{});
+        if(part.kind==='voice'&&audio.paused)audio.play().catch(()=>{});
+      }
       const voiceClock=part.kind==='voice'&&!audio.ended;
-      const local=Math.max(0,voiceClock?audio.currentTime-part.voiceStart:video.currentTime-part.sourceStart);
+      const local=Math.max(0,voiceClock?audio.currentTime-part.voiceStart:(video.currentTime-part.sourceStart)/(part.speed||1));
       if(local>=part.duration-.008||video.ended){
         const next=plan[i+1];
         if(!next){audio.pause();video.pause();setPlaying(false);setVoiceTime(part.start+part.duration);setSourceTime(part.sourceStart+part.duration);return;}
         const nextClipObj=p?.clips.find(c=>c.id===next.clipId),prevClipObj=p?.clips.find(c=>c.id===selectedRef.current);
         const nextUrl=clipSource(p,nextClipObj)?.url,prevUrl=clipSource(p,prevClipObj)?.url;
+        const continuous=continuousCut(p,prevClipObj,nextClipObj);
         selectedRef.current=next.clipId;setSelected(next.clipId);
-        if(nextUrl&&prevUrl&&nextUrl!==prevUrl){
+        const swapped=!continuous&&swapPrepared(p,nextClipObj,next.sourceStart);
+        if(swapped){
+          player.current.playbackRate=next.speed||1;
+        }else if(nextUrl&&prevUrl&&nextUrl!==prevUrl){
           video.playbackRate=1;
           pendingVideoRef.current={time:next.sourceStart,play:true};
+          pendingCut.current={clipId:next.clipId,startedAt:now};audio.pause();
         }else{
-          video.playbackRate=1;
-          if(Math.abs(video.currentTime-next.sourceStart)>0.08)video.currentTime=next.sourceStart;
+          video.playbackRate=next.speed||1;
+          if(Math.abs(video.currentTime-next.sourceStart)>(continuous?.8:.08)){if(!continuous){pendingCut.current={clipId:next.clipId,startedAt:now};audio.pause();}video.currentTime=next.sourceStart;}
           if(video.paused)video.play().catch(()=>{});
         }
-        if(next.kind==='voice'){if(part.kind!=='voice'||Math.abs(audio.currentTime-next.voiceStart)>.12)audio.currentTime=next.voiceStart;if(audio.paused)audio.play().catch(()=>{});}else audio.pause();
+        if(next.kind==='voice'){if(part.kind!=='voice'||pendingCut.current||Math.abs(audio.currentTime-next.voiceStart)>.12)audio.currentTime=next.voiceStart;if(audio.paused&&!pendingCut.current)audio.play().catch(()=>{});}else audio.pause();
         setVoiceTime(next.start);setSourceTime(next.sourceStart);
       }else{
         const expected=part.sourceStart+local*(part.speed||1);
         if(voiceClock&&!pendingVideoRef.current&&video.readyState>=1&&!video.seeking){
           const drift=expected-video.currentTime;
           const baseRate=part.speed||1;
-          if(Math.abs(drift)>0.75||drift<-0.20){video.playbackRate=baseRate;video.currentTime=expected;}
-          else if(Math.abs(drift)>0.08){video.playbackRate=Math.min(1.45,Math.max(0.55,baseRate+drift*0.8));}
-          else if(Math.abs(video.playbackRate-baseRate)>0.02){video.playbackRate=baseRate;}
+          // Never accelerate/decelerate an original-speed preview to follow
+          // narration. Only resync on a significant drift; continuous source
+          // clip boundaries do not trigger a new seek.
+          if(Math.abs(baseRate-1)<.001){if(video.playbackRate!==1)video.playbackRate=1;if(Math.abs(drift)>.85)video.currentTime=expected;}
+          else if(Math.abs(drift)>.75||drift<-.20){video.playbackRate=baseRate;video.currentTime=expected;}
+          else if(Math.abs(video.playbackRate-baseRate)>.02){video.playbackRate=baseRate;}
         }else if(video.playbackRate!==1){video.playbackRate=1;}
         if(now-lastPaint>45){setVoiceTime(part.start+local);setSourceTime(expected);lastPaint=now;}
       }
@@ -327,6 +385,7 @@ function App(){
   },[playing,mode,project?.settings.audio]);
   const seek=seconds=>{
     if(!player.current)return;
+    pendingCut.current=null;
     if(mode==='source'||mode==='export'){player.current.currentTime=seconds;setSourceTime(seconds);return;}
     let remaining=seconds;
     for(let i=0;i<clips.length;i++){
@@ -359,7 +418,7 @@ function App(){
     try{
       const old=projectRef.current,oldIndex=old.clips.findIndex(c=>c.id===command.id);
       const next=editTimeline(old,{...command,at:command.type==='split'?(player.current?.currentTime??sourceTime):command.at});
-      if(next===old)return;change(next);player.current?.pause();voicePlayer.current?.pause();setMode('timeline');
+      if(next===old)return;change(next);if(command.type==='confirm'){notice('已确认此镜头，无需重新匹配。');return;}player.current?.pause();voicePlayer.current?.pause();setMode('timeline');
       const focus=next.clips.find(c=>c.id===command.id)||next.clips[Math.min(oldIndex,next.clips.length-1)];
       setSelected(focus?.id||null);setSourceTime(focus?.start||0);if(player.current&&focus)player.current.currentTime=focus.start;
       if(native&&focus&&((command.type==='trim'&&command.edge==='start')||command.type==='replace')){
@@ -381,6 +440,13 @@ function App(){
     notice(result.inserted?`已补回 ${result.inserted} 段人物对白${result.skipped?`；${result.skipped} 段未找到可靠对应，未插入。`:'，解说会自动让开。'}`:result.reason);
     return result;
   }).catch(()=>{});
+  const repairFlash=async id=>{
+    player.current?.pause();voicePlayer.current?.pause();setPlaying(false);
+    try{const result=await runTool('本地检测闪帧',()=>api('repairFlash',projectRef.current,id));
+      if(result.changes?.length){change(result.project);goClip(id);notice(`已消除首尾短残帧，镜头时长保持不变（本地处理）`);}
+      else notice(result.blocked?'发现短残帧，但安全微调会与其他片段冲突，请手动更换镜头。':result.unchecked?'此次未完成切镜检查，请稍后重试。':!result.eligible?'此次选中镜头需要保留原声或属于拼接片段，未移动。':'未发现可安全修复的首尾短残帧。');
+    }catch{}
+  };
   const openMatching=(replace=false)=>{setReplaceClipId(replace?selected:null);setToolTab('matching');setModal('tools');player.current?.pause();voicePlayer.current?.pause();};
   useEffect(()=>{
     const handler=e=>{
@@ -508,7 +574,14 @@ function App(){
       <div className="preview-header"><h2>画面预览</h2><div className="segmented preview-modes"><button className={mode==='timeline'?'active':''} onClick={()=>{setMode('timeline');player.current?.pause();if(clip)goClip(clip.id);}}>时间线</button><button className={mode==='source'?'active':''} onClick={()=>{setMode('source');player.current?.pause();}}>原片</button>{exportedVideo&&<button className={mode==='export'?'active':''} onClick={()=>{setMode('export');player.current?.pause();setSourceTime(0);if(player.current)player.current.currentTime=0;}}>成片</button>}</div>{mode==='export'&&exportedVideo&&<button className="text-button" onClick={()=>api('reveal',exportedVideo.path)} title={exportedVideo.path}>打开成片位置 <ArrowUpRight size={13}/></button>}<span className="preview-resolution">{project?.settings.ratio||'16:9'}<span>30 FPS</span></span></div>
       <div className="preview-space">
         <div ref={stage} className={`video-stage ${mode!=='export'&&project?.settings.ratio==='9:16'?'portrait':mode!=='export'&&project?.settings.ratio==='4:3'?'ratio-4-3':''}`}>
-          {hasSource||exportedVideo?<><video ref={player} src={mode==='export'&&exportedVideo?exportedVideo.url:(activeVideoSource?.url||project.source.url)} poster={mode==='export'&&exportedVideo?(exportedVideo.posterUrl||activeVideoSource?.posterUrl):(activeVideoSource?.posterUrl||project.source.posterUrl)} preload="metadata" style={mode==='export'?undefined:videoTransformStyle(project?.settings)} muted={muted||(mode==='timeline'&&project.settings.audio!=='source'&&!(project.settings.audio==='story'&&clip?.audioRole==='original'))} onLoadedMetadata={()=>{if(!player.current)return;const pending=pendingVideoRef.current;if(pending){pendingVideoRef.current=null;player.current.currentTime=pending.time;setSourceTime(pending.time);if(pending.play)player.current.play().catch(()=>notice('此视频格式无法直接播放，可尝试 MP4（H.264）文件。','error'));}else{const t=modeRef.current==='timeline'?(clip?.start||0):0;player.current.currentTime=t;setSourceTime(t);}}} onTimeUpdate={updateTime} onPlay={()=>setPlaying(true)} onPause={()=>{if(pendingVideoRef.current?.play)return;if(player.current?.ended&&modeRef.current==='timeline'&&['voice','story'].includes(projectRef.current?.settings.audio))return;setPlaying(false);if(!audition.current)voicePlayer.current?.pause();}} onEnded={()=>{if(modeRef.current==='timeline'&&['voice','story'].includes(projectRef.current?.settings.audio))return;setPlaying(false);voicePlayer.current?.pause();}} onError={()=>notice('当前视频格式无法预览，请尝试 H.264 编码的 MP4。','error')} onClick={togglePlay}/>
+          {hasSource||exportedVideo?<>{[0,1].map(slot=><video key={slot} ref={slot===0?attachVideo0:attachVideo1} className="preview-buffer" preload="auto" style={mode==='export'?undefined:videoTransformStyle(project?.settings)}
+            onLoadedMetadata={e=>{const video=e.currentTarget;if(video!==player.current){if(preparedCut.current?.slot===slot)seekPreparedVideo(video,preparedCut.current);return;}const pending=pendingVideoRef.current;if(pending){pendingVideoRef.current=null;video.currentTime=pending.time;setSourceTime(pending.time);if(pending.play)video.play().catch(()=>notice('此视频格式无法直接播放，可尝试 MP4（H.264）文件。','error'));}else{const t=modeRef.current==='timeline'?(projectRef.current?.clips?.find(c=>c.id===selectedRef.current)?.start||0):0;video.currentTime=t;setSourceTime(t);}}}
+            onTimeUpdate={e=>{if(e.currentTarget===player.current)updateTime();}}
+            onPlay={e=>{if(e.currentTarget===player.current)setPlaying(true);}}
+            onPause={e=>{if(e.currentTarget!==player.current||pendingVideoRef.current?.play||pendingCut.current)return;if(player.current?.ended&&modeRef.current==='timeline'&&['voice','story'].includes(projectRef.current?.settings.audio))return;setPlaying(false);if(!audition.current)voicePlayer.current?.pause();}}
+            onEnded={e=>{if(e.currentTarget!==player.current)return;if(modeRef.current==='timeline'){if(['voice','story'].includes(projectRef.current?.settings.audio))return;const list=projectRef.current?.clips||[],i=list.findIndex(c=>c.id===selectedRef.current);if(i>=0&&list[i+1]){goClip(list[i+1].id,true);return;}}setPlaying(false);voicePlayer.current?.pause();}}
+            onError={e=>{if(e.currentTarget!==player.current)return;pendingCut.current=null;pendingVideoRef.current=null;setPlaying(false);voicePlayer.current?.pause();notice('当前视频格式无法预览，请尝试 H.264 编码的 MP4。','error');}}
+            onClick={togglePlay}/>)}
           {mode!=='export'&&project?.settings.blackBar&&<div className="subtitle-mask" style={{height:`${project.settings.barHeight/(project.settings.ratio==='9:16'?1920:1080)*100}%`}}/>}
           <div className="preview-badge"><span/>{mode==='export'&&exportedVideo?`已保存成片 · ${exportedVideo.name}`:mode==='source'?(sources.length>1&&activeVideoSource?`原片预览 · ${activeVideoSource.name}`:'原片预览'):'试剪预览'}</div>
           {!playing&&<button className="stage-play" onClick={togglePlay} aria-label="播放画面"><Play size={25} fill="currentColor"/></button>}
@@ -580,7 +653,7 @@ function App(){
       onSelect={id=>{setMode('timeline');goClip(id);}} onSeek={seconds=>{modeRef.current='timeline';setMode('timeline');seek(seconds);}}
       onEdit={editClip} onUndo={()=>restoreHistory('undo')} onRedo={()=>restoreHistory('redo')}
       canUndo={history.current.undo.length>0} canRedo={history.current.redo.length>0}
-      onMatch={()=>openMatching()} onReplace={()=>openMatching(true)} onImport={importFolder}/>
+      onMatch={()=>openMatching()} onReplace={()=>openMatching(true)} onRepairFlash={repairFlash} onImport={importFolder}/>
     </>}
 
     <footer className="statusbar"><span><span className="status-dot"/>{env.ffmpeg?'视频引擎就绪':'正在检查视频引擎'}<span className="status-separator">/</span>{native?'本地桌面版':'浏览器预览'}</span><span>映序 {env.version||'0.6.3'} <span className="status-separator">·</span> 解说剪辑工作台</span></footer>

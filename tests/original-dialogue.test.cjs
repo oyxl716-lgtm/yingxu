@@ -15,6 +15,24 @@ test('explicit original markers are separated from narration, and quoted narrati
   assert.deepEqual(parseScript(`原画：\n甲：“${quote}”\n${first}\n他想起了“以前的承诺”。`).map(p=>p.kind),['original','narration','narration']);
   assert.deepEqual(narration.paragraphs(fixture().script.text),[first,second]);
 });
+test('screenshot format with corner quotes enters both original-audio matching and live word counts',async()=>{
+  const q1='以你的智慧，你不应该在别人之下。',q2='所以我希望你离开你那破烂的公司。';
+  const p=fixture();
+  p.script.text=`${first}\n\n原画：\n苏萌：『${q1}』\n苏萌：『${q2}』\n\n${second}`;
+  p.analysis.source.segments=[{start:20,end:22.5,text:q1},{start:23,end:26,text:q2}];
+  assert.deepEqual(parseScript(p.script.text).filter(x=>x.kind==='original'),[{kind:'original',speaker:'苏萌',text:q1},{kind:'original',speaker:'苏萌',text:q2}]);
+  const {parseScriptSummary}=await import('../src/script-format.mjs');
+  const summary=parseScriptSummary(p.script.text);
+  assert.equal(summary.originalQuotes,2);
+  assert.equal(summary.originalChars,q1.length+q2.length);
+  assert.equal(summary.narrationChars,first.length+second.length);
+  assert.equal(summary.totalChars,summary.originalChars+summary.narrationChars);
+  assert.deepEqual(narration.paragraphs(p.script.text),[first,second]);
+  const restored=restoreDialogue(p);
+  assert.equal(restored.inserted,2);
+  assert.equal(restored.skipped,0);
+  assert.equal(restored.project.clips.filter(c=>c.audioRole==='original').length,2);
+});
 test('unquoted speaker dialogue, inline markers and ASCII quotes under 【原画】 are parsed consistently',async()=>{
   const script=[
     '【原画】',
@@ -46,6 +64,23 @@ test('unquoted speaker dialogue, inline markers and ASCII quotes under 【原画
   const summary=parseScriptSummary(script);
   assert.equal(summary.originalQuotes,4);
   assert.equal(summary.narrationBlocks,3);
+});
+test('empty bracketed original marker with an inside colon starts original dialogue',async()=>{
+  const script=`【原画：】\n周总理：${quote}\n${first}`;
+  assert.deepEqual(parseScript(script),[
+    {kind:'original',speaker:'周总理',text:quote},
+    {kind:'narration',text:first}
+  ]);
+  const {parseScriptSummary}=await import('../src/script-format.mjs');
+  const summary=parseScriptSummary(script);
+  assert.equal(summary.originalQuotes,1);
+  assert.equal(summary.narrationBlocks,1);
+
+  const project=fixture();
+  project.script.text=`【原画：】\n周总理：“${quote}”\n${first}\n${second}`;
+  const restored=restoreDialogue(project);
+  assert.equal(restored.inserted,1);
+  assert.equal(restored.project.clips.filter(clip=>clip.audioRole==='original').length,1);
 });
 test('Traditional Chinese ASR transcripts match Simplified narration and 【原画】 dialogue',()=>{
   const p=engine.freshProject();

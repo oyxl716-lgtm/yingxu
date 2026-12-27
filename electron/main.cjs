@@ -9,23 +9,62 @@ const crypto=require('node:crypto');
 const engine=require('./engine.cjs');
 const automation=require('./automation.cjs');
 const eventPlanner=require('./event-planner.cjs');
+const subtitlePlanner=require('./subtitle-planner.cjs');
+const flashGuard=require('./flash-guard.cjs');
+const storyRange=require('./story-range.cjs');
 const {concurrent}=require('./concurrent.cjs');
 const {settingsStore}=require('./model-settings.cjs');
 const {recentProjects}=require('./recent-projects.cjs');
 const {promptStore}=require('./prompt-presets.cjs');
 const {ttsService}=require('./tts-service.cjs');
 const scriptWriter=require('./script-writer.cjs');
+const narratoWriter=require('./narrato-writer.cjs');
+const usageLedger=require('./usage-ledger.cjs');
+const editingModes=require('./editing-modes.cjs');
 const jianying=require('./jianying.cjs');
 const {projectSources,clipSource,samePath,resolveVirtualTime,virtualizeProject,demapVirtualResult,findSourceAnalysis,buildMergedTranscript}=require('./multi-source.cjs');
 
 protocol.registerSchemesAsPrivileged([{scheme:'yingxu-media',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true}}]);
 let win,exportController,toolStatus,dirty=false,closeApproved=false;
 const modelSettings=()=>settingsStore(path.join(app.getPath('userData'),'model-settings.json'),safeStorage);
+async function resolveDialogueAnchors(project,config,task,limited){
+  const original=require('./original-dialogue.cjs');
+  if(!limited)return original.resolveOriginalMap(project,automation.chat,config,{signal:task.signal});
+  // Exact local dialogue hits are always retained. Limit supplementary requests
+  // independently from the text planner instead of repeatedly searching after matching.
+  const local=await original.resolveOriginalMap(project,null,null,{signal:task.signal});
+  if(local.size>=original.parseScript(project.script?.text).filter(p=>p.kind==='original').length)return local;
+  let calls=0;
+  const signal=AbortSignal.any([task.signal,AbortSignal.timeout(90000)]);
+  const boundedChat=(...args)=>{if(++calls>2)throw new Error('原画补检达到本次请求上限');return automation.chat(...args);};
+  try{return await original.resolveOriginalMap(project,boundedChat,config,{signal});}
+  catch(error){if(task.signal.aborted||usageLedger.storage.getStore()?.blocked)throw error;return local;}
+}
 const promptPresets=()=>promptStore(path.join(app.getPath('userData'),'prompt-presets.json'),{defaultPresetsFile:path.join(__dirname,'default-prompt-presets.json')});
 let ttsInstance;
 const tts=()=>ttsInstance??=ttsService({userDataDir:app.getPath('userData'),ffmpegPath:()=>engine.findTool('ffmpeg'),engine});
 const scriptsDir=()=>path.join(app.getPath('userData'),'scripts');
 const analysisCache=()=>path.join(app.getPath('userData'),'analysis');
+async function prepareStoryRanges(p,task){
+  const report=await storyRange.detectProject(p,analysisCache(),{signal:task.signal,onProgress:e=>task.onProgress({label:e.label,progress:.01})});
+  Object.assign(p,report.project);
+  if(report.pending.length)throw new Error('未能确认 '+report.pending.slice(0,3).join('、')+' 的完整片头片尾。请在灵感页「剧情范围」中确认有效区间，避免误用片头片尾。');
+  return report;
+}
+function enforceStoryRanges(result){
+  const report=storyRange.repairProject(result.project);
+  require('./narration.cjs').auditTimeline(report.project);
+  result.project=report.project;result.storyGuard={fixed:report.changes.length,dropped:report.dropped};
+  if(report.changes.length)result.weakCount=report.project.clips.filter(c=>c.weak&&c.audioRole!=='original').length;
+}
+async function guardMatchedProject(result,task,from,to){
+  task.onProgress({progress:from,label:'本地检查短残帧（不调用模型）'});
+  try{
+    const flash=await flashGuard.scanAndRepair(result.project,analysisCache(),{signal:task.signal,onProgress:e=>task.onProgress({...e,progress:from+(e.progress||0)*(to-from)})});
+    require('./narration.cjs').auditTimeline(flash.project);
+    result.project=flash.project;result.flashGuard={fixed:flash.changes.length,scanned:flash.scanned,screened:flash.screened,unchecked:flash.unchecked,blocked:flash.blocked};
+  }catch(error){if(task.signal.aborted)throw error;result.flashGuard={fixed:0,scanned:0,screened:0,unchecked:result.project.clips.filter(c=>flashGuard.eligible(result.project,c)).length,blocked:0};}
+}
 const modelsDir=()=>path.join(app.getPath('userData'),'models');
 const bundledModelsDir=()=>process.resourcesPath?path.join(process.resourcesPath,'models'):path.join(__dirname,'../build-resources/models');
 let cachedAppStorageDir;
@@ -139,6 +178,7 @@ async function toolTask(label,fn,{projectId='',projectName='',projectPath=null}=
     throw new Error(projectId?'当前项目已有任务正在运行，请等待完成或取消；你可以新建或切换其他项目同步运行。':'已有工具任务正在运行，请等待完成或取消。');
   }
   const controller=new AbortController();
+  const accounting=usageLedger.createTask(app.getPath('userData'),{projectId:String(projectId||''),label});
   const entry={key,projectId:String(projectId||''),name:String(projectName||''),path:projectPath||taskStates.get(key)?.path||null,label,progress:0,running:true,error:false,updatedAt:Date.now(),completedAt:null,controller};
   runningTasks.set(key,entry);
   const pubState=()=>({key:entry.key,projectId:entry.projectId,name:entry.name,path:entry.path,label:entry.label,progress:entry.progress,running:entry.running,error:entry.error,updatedAt:entry.updatedAt,completedAt:entry.completedAt});
@@ -170,13 +210,14 @@ async function toolTask(label,fn,{projectId='',projectName='',projectPath=null}=
   };
   let taskFailed=false;
   try{
-    return await fn({signal:controller.signal,onProgress,syncProject,bindPath:p=>{if(p){entry.path=p;taskStates.set(key,pubState());}}});
+    return await usageLedger.storage.run(accounting,()=>fn({signal:controller.signal,onProgress,syncProject,bindPath:p=>{if(p){entry.path=p;taskStates.set(key,pubState());}}}));
   }catch(err){
     taskFailed=true;
     entry.error=true;
     entry.label=err?.message||'任务执行失败';
     throw err;
   }finally{
+    usageLedger.finish(accounting,controller.signal.aborted?'cancelled':taskFailed?'failed':'complete');
     runningTasks.delete(key);
     entry.running=false;
     entry.completedAt=Date.now();
@@ -260,7 +301,7 @@ async function hydrate(project,{signal}={}){
       clip.posterUrl=mediaUrl(await engine.poster(clipSrc,clip.start,cache(),taskSignal));
     },{signal});
   }
-  if(p.voice){p.voice=await engine.probe(p.voice.path);p.voice.url=mediaUrl(p.voice.path);p.voice.peaks=await engine.waveform(p.voice.path);}
+  if(p.voice){const saved=p.voice;p.voice=await engine.probe(saved.path);if(saved.scriptKey)p.voice.scriptKey=saved.scriptKey;p.voice.url=mediaUrl(p.voice.path);p.voice.peaks=await engine.waveform(p.voice.path);}
   if(p.script) p.script=await engine.readScript(p.script.path);
   if(p.sources.length){
     const loadedSources=[];
@@ -347,6 +388,8 @@ const calls={
     return toolTask(`正在下载 ${modelName} 识别模型`,task=>automation.worker({action:'download_model',model:modelName,ffmpeg:tryFindFfmpeg(),modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir()},task));
   },
   async getModelSettings(){return modelSettings().publicSettings();},
+  async getApiUsage(projectId=''){return usageLedger.summary(app.getPath('userData'),String(projectId||''),await modelSettings().publicSettings());},
+  async saveApiUsageSettings(input={}){const config=await modelSettings().publicSettings();usageLedger.saveSettings(app.getPath('userData'),config,input);return usageLedger.summary(app.getPath('userData'),String(input.projectId||''),config);},
   async saveModelSettings(input){return modelSettings().save(input);},
   async fetchAvailableModels(draft={}){
     const saved=await modelSettings().privateSettings();
@@ -377,9 +420,9 @@ const calls={
       const a=findSourceAnalysis(p,src,i);
       if(!a||a.fingerprint!==await automation.fingerprint(src.path))throw new Error('原片素材已变化，请重新识别原片和配音。');
     }
-    const {virtualProject,isMulti}=virtualizeProject(p);
+    const virtual=virtualizeProject(p),isMulti=virtual.isMulti,virtualProject=storyRange.matchingView(virtual.virtualProject);
     const voiceEnvelope=await automation.loadVoiceEnvelope(virtualProject);
-    const rows=automation.matchProject(virtualProject,voiceEnvelope);
+    const rows=automation.matchProject(virtualProject,voiceEnvelope);for(const row of rows)row.candidates=row.candidates.filter(c=>storyRange.allowed(virtualProject.source,c.start,c.end));
     if(!isMulti)return rows;
     return rows.map(r=>({
       ...r,
@@ -393,6 +436,7 @@ const calls={
     let p=engine.validateProject(project);
     if(!p.source||!p.voice)throw new Error('请先导入原片和解说配音。');
     return toolTask('自动匹配画面',async task=>{
+      await prepareStoryRanges(p,task);
       const config=options.useModel?await modelSettings().privateSettings():null;
       if(options.useModel&&(!config.baseUrl||!config.model))throw new Error('请先保存模型配置，或关闭 AI 看图匹配。');
       await ensureSourcesTranscribed(p,{model:options.model||'small',device:options.device||'auto',task,progressStart:0,progressSpan:0.10,syncAfter:false});
@@ -406,17 +450,24 @@ const calls={
         );
         p.analysis={...p.analysis,voice:analysis};
       }
-      const {virtualProject,isMulti}=virtualizeProject(p);
+      const virtual=virtualizeProject(p),isMulti=virtual.isMulti,virtualProject=storyRange.matchingView(virtual.virtualProject);
+      const mode=editingModes.editMode(options.editMode),useSubtitles=Boolean(config&&editingModes.subtitleMode(mode));
       let aiDialogueHits=null;
       if(config&&virtualProject.source?.hasAudio&&virtualProject.analysis?.source?.segments?.length){
         try{
           task.onProgress({progress:.18,label:'正在定位原画对白时间锚点'});
-          aiDialogueHits=await require('./original-dialogue.cjs').resolveOriginalMap(virtualProject,automation.chat,config,{signal:task.signal});
+          aiDialogueHits=await resolveDialogueAnchors(virtualProject,config,task,useSubtitles);
         }catch(error){if(task.signal.aborted)throw error;}
       }
       const result=await automation.autoTimeline(virtualProject,{...task,
-        arrange:config?rows=>eventPlanner.planRows(virtualProject,rows,config,analysisCache(),{...task,concurrency:2,aiDialogueHits,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir()}):null});
-      if((aiDialogueHits?.size||config)&&result.originalDialogue?.skipped>0){
+        plannedRowsFinal:useSubtitles,
+        arrange:useSubtitles?rows=>subtitlePlanner.planRows(virtualProject,rows,config,analysisCache(),{...task,mode,aiDialogueHits}):config?rows=>eventPlanner.planRows(virtualProject,rows,config,analysisCache(),{...task,concurrency:2,aiDialogueHits,modelsDir:modelsDir(),bundledModelsDir:bundledModelsDir(),indexMode:editingModes.indexMode(options.indexMode),editMode:mode}):null,
+        polish:config&&!useSubtitles?rows=>eventPlanner.polishTimelineRows(virtualProject,rows,config,path.join(analysisCache(),'continuity-review'),{...task,editMode:mode}):null,
+        verifyFinal:config&&!useSubtitles?(timeline,rows)=>eventPlanner.reviewFinalTimeline(virtualProject,timeline,rows,config,path.join(analysisCache(),'final-shot-review'),task):null});
+      if(useSubtitles&&aiDialogueHits?.size&&result.originalDialogue?.skipped>0){
+        const recovered=require('./original-dialogue.cjs').restoreDialogue(result.project,aiDialogueHits);
+        result.project=recovered.project;result.originalDialogue={inserted:recovered.inserted,skipped:recovered.skipped};
+      }else if(!useSubtitles&&(aiDialogueHits?.size||config)&&result.originalDialogue?.skipped>0){
         try{
           if(config)task.onProgress({progress:.89,label:'正在结合时间线与原声音画补检未命中的原画对白'});
           const recovered=await require('./original-dialogue.cjs').recoverDialogueAfterTimeline(
@@ -427,7 +478,9 @@ const calls={
           result.originalDialogue={inserted:recovered.inserted,skipped:recovered.skipped};
         }catch(error){if(task.signal.aborted)throw error;}
       }
-      result.project=engine.validateProject(isMulti?demapVirtualResult(p,result.project):result.project);
+      result.project=engine.validateProject(isMulti?demapVirtualResult(p,result.project):{...result.project,analysis:p.analysis});
+      enforceStoryRanges(result);
+      await guardMatchedProject(result,task,.90,.92);
       task.onProgress({progress:.92,label:'生成时间线和镜头缩略图'});
       result.project=await hydrate(result.project,{signal:task.signal});
       if(task.signal.aborted)throw new Error('已取消任务');
@@ -441,10 +494,11 @@ const calls={
       return result;
     },{projectId:p.id,projectName:p.name});
   },
+  async detectStoryRanges(project){const p=engine.validateProject(project);return toolTask('本地识别剧情范围',async task=>{const report=await storyRange.detectProject(p,analysisCache(),{signal:task.signal,onProgress:task.onProgress});return {...report,project:await hydrate(report.project)};},{projectId:p.id,projectName:p.name});},
   async searchCandidates(project,text,duration){
     const p=engine.validateProject(project);if(!p.analysis?.source)throw new Error('请先识别原片对白。');
-    const {virtualProject,isMulti}=virtualizeProject(p);
-    const ranked=automation.rank(String(text).slice(0,3000),virtualProject.analysis.source.segments,virtualProject.source.duration,Math.max(1,Math.min(30,Number(duration)||6)));
+    const virtual=virtualizeProject(p),isMulti=virtual.isMulti,virtualProject=storyRange.matchingView(virtual.virtualProject);
+    const ranked=automation.rank(String(text).slice(0,3000),virtualProject.analysis.source.segments,virtualProject.source.duration,Math.max(1,Math.min(30,Number(duration)||6))).filter(c=>storyRange.allowed(virtualProject.source,c.start,c.end));
     if(!isMulti)return ranked;
     return ranked.map(c=>{
       const hit=resolveVirtualTime(virtualProject.source,c.start);
@@ -455,12 +509,22 @@ const calls={
     const p=engine.validateProject(project);if(!p.source)return [];
     return Promise.all((row?.candidates||[]).slice(0,4).map(async c=>{
       const cSrc=clipSource(p,c);
-      if(!cSrc||!Number.isFinite(c.start)||c.start<0||c.start>=cSrc.duration)return null;
+      if(!cSrc||!storyRange.allowed(cSrc,c.start,c.end))return null;
       return mediaUrl(await engine.poster(cSrc,c.start,cache()));
     }));
   },
+  async repairFlash(project,clipId){
+    const p=engine.validateProject(project);
+    if(!p.clips.some(c=>c.id===clipId))throw new Error('请先选中需要修复的镜头。');
+    return toolTask('本地检测闪帧',async task=>{
+      const report=await flashGuard.scanAndRepair(p,analysisCache(),{clipId,signal:task.signal,onProgress:task.onProgress,deadlineMs:25000});
+      const fixes=new Map(report.changes.map(c=>[c.clipId,c]));
+      const clips=await Promise.all(project.clips.map(async c=>{const fix=fixes.get(c.id);if(!fix)return c;const next={...c,start:fix.start,end:fix.end};next.posterUrl=mediaUrl(await engine.poster(clipSource(p,next),next.start,cache(),task.signal));return next;}));
+      return {...report,project:{...project,clips,matches:report.project.matches}};
+    },{projectId:p.id,projectName:p.name});
+  },
   async reviewCandidates(project,row){const p=engine.validateProject(project);return toolTask('正在复核画面',async options=>automation.reviewCandidates(p,row,await modelSettings().privateSettings(),cache(),options),{projectId:p.id,projectName:p.name});},
-  async applyMatches(project){const p=engine.validateProject(project);return hydrate(automation.buildTimeline(p,p.matches));},
+  async applyMatches(project){const p=engine.validateProject(project);const report=storyRange.repairProject(automation.buildTimeline(p,p.matches));return hydrate(report.project);},
   async restoreDialogue(project){
     const p=engine.validateProject(project);if(p.script)p.script=await engine.readScript(p.script.path);
     const needSrcAsr=projectSources(p).some((src,i)=>{const a=findSourceAnalysis(p,src,i);return !a||a.asrVersion!==automation.ASR_VERSION;});
@@ -469,7 +533,7 @@ const calls={
       await toolTask('正在补全原片对白识别',task=>ensureSourcesTranscribed(p,{model,device:'auto',task,progressStart:0,progressSpan:1,syncAfter:false}),{projectId:p.id,projectName:p.name});
     }
     const dialogue=require('./original-dialogue.cjs');
-    const {virtualProject,isMulti}=virtualizeProject(p);
+    const virtual=virtualizeProject(p),isMulti=virtual.isMulti,virtualProject=storyRange.matchingView(virtual.virtualProject);
     let result=dialogue.restoreDialogue(virtualProject);
     const usedAi=p.matches?.some(m=>m.review||m.candidates?.some(c=>c.method==='semantic'));
     if(result.skipped>0&&usedAi){
@@ -478,8 +542,9 @@ const calls={
         if(config?.baseUrl&&config?.model)result=await dialogue.restoreDialogueWithModel(virtualProject,automation.chat,config);
       }catch{}
     }
-    const finalProject=isMulti?demapVirtualResult(p,result.project):result.project;
-    return {...result,project:await hydrate(engine.validateProject(finalProject))};
+    const finalProject=isMulti?demapVirtualResult(p,result.project):{...result.project,analysis:p.analysis};
+    const clean=storyRange.repairProject(engine.validateProject(finalProject));
+    return {...result,project:await hydrate(clean.project)};
   },
   async getPromptPresets(){return promptPresets().list();},
   async savePromptPreset(input){return promptPresets().save(input);},
@@ -566,44 +631,56 @@ const calls={
     await fs.writeFile(r.filePath,clean,'utf8');
     return r.filePath;
   },
-  async generateAgentScript(project,{prompt,wordCount='',recognizeFirst=true,model='small',device='auto',modelName='',backgroundNotes}={}){
-    let p=engine.validateProject(project);
+  async analyzeAgentPlot(project,{title='',model='small',device='auto',modelName='',backgroundNotes}={}){
+    const p=engine.validateProject(project);
     if(typeof backgroundNotes==='string')p.backgroundNotes=backgroundNotes.trim().slice(0,12000)||undefined;
     const sources=normalizeSourceListForProject(p);
     if(!sources.length)throw new Error('请先在左侧「灵感」页面上传或导入原片。');
-    return toolTask('正在看片创作文案',async task=>{
-      const config=await modelSettings().privateSettings();
-      if(!config.baseUrl||!config.model)throw new Error('请先在「模型配置」填写并保存模型服务地址与名称。');
+    return toolTask('影视解说 · 剧情理解',async task=>{
       const chosen=String(modelName||'').trim();
-      const writerConfig=chosen?await modelSettings().privateChatSettings(chosen):config;
-      if(recognizeFirst){
-        await ensureSourcesTranscribed(p,{model,device,task,progressStart:0,progressSpan:0.22,syncAfter:true});
-      }
-      const generated=await scriptWriter.generateScript({
-        source:p.source,
-        sources,
-        analysis:p.analysis?.source,
-        analysesByPath:p.analysis?.sources,
-        backgroundNotes:p.backgroundNotes||'',
-        config,
-        writerConfig,
-        userPrompt:prompt,
-        wordCount,
-        cacheDir:analysisCache(),
-        ffmpeg:engine.findTool('ffmpeg'),
-        signal:task.signal,
-        onProgress:ev=>task.onProgress({...ev,progress:recognizeFirst?0.22+(ev.progress||0)*0.78:(ev.progress||0)}),
-      });
-      if(generated.sourceIndex)p.analysis={...p.analysis,sourceIndex:generated.sourceIndex};
-      await fs.mkdir(scriptsDir(),{recursive:true});
-      const outFile=path.join(scriptsDir(),`创作文案-${Date.now()}.txt`);
-      await fs.writeFile(outFile,generated.text,'utf8');
-      p.script={path:outFile,name:`${path.parse(p.source.name).name}-创作文案.txt`,text:generated.text};
+      const config=chosen?await modelSettings().privateChatSettings(chosen):await modelSettings().privateSettings();
+      if(!config.baseUrl||!config.model)throw new Error('请先配置文本模型服务地址和名称。');
+      await prepareStoryRanges(p,task);
+      await ensureSourcesTranscribed(p,{model,device,task,progressStart:0,progressSpan:0.48,syncAfter:true});
+      const subtitles=narratoWriter.sourceSubtitle(projectSources(p),p.analysis);
+      const name=String(title||path.parse(sources[0].name).name).trim();
+      const text=await narratoWriter.analyzePlot({subtitles,title:name,backgroundNotes:p.backgroundNotes||'',config,signal:task.signal,onProgress:ev=>task.onProgress({...ev,progress:0.48+(ev.progress||0)*0.52})});
+      p.narrationAnalysis={text,key:subtitles.key,title:name,backgroundNotes:p.backgroundNotes||'',subtitleCount:subtitles.count,createdAt:Date.now()};
       await task.syncProject(p,{emitPatch:false});
-      return {text:generated.text,mode:generated.mode,project:await hydrate(p)};
+      return {plot:text,plotKey:subtitles.key,subtitleCount:subtitles.count,project:await hydrate(p)};
     },{projectId:p.id,projectName:p.name});
   },
-  async indexAgentSource(project,{recognizeFirst=true,force=false,model='small',device='auto',backgroundNotes}={}){
+  async generateAgentScript(project,{prompt='',wordCount='',title='',genre='剧情/情感',customGenre='',language='简体中文（中国）',openingRule='',originalSoundRatio='auto',plotAnalysis='',plotKey='',model='small',device='auto',modelName='',backgroundNotes}={}){
+    let p=engine.validateProject(project);
+    const ratio=narratoWriter.normalizeOriginalSoundRatio(originalSoundRatio);
+    if(typeof backgroundNotes==='string')p.backgroundNotes=backgroundNotes.trim().slice(0,12000)||undefined;
+    const sources=normalizeSourceListForProject(p);
+    if(!sources.length)throw new Error('请先在左侧「灵感」页面上传或导入原片。');
+    return toolTask('影视解说 · 自动创作文案',async task=>{
+      const chosen=String(modelName||'').trim();
+      const config=chosen?await modelSettings().privateChatSettings(chosen):await modelSettings().privateSettings();
+      if(!config.baseUrl||!config.model)throw new Error('请先配置文本模型服务地址和名称。');
+      await prepareStoryRanges(p,task);
+      await ensureSourcesTranscribed(p,{model,device,task,progressStart:0,progressSpan:0.28,syncAfter:true});
+      const subtitles=narratoWriter.sourceSubtitle(projectSources(p),p.analysis);
+      const name=String(title||path.parse(sources[0].name).name).trim();
+      if(String(plotAnalysis||'').trim()&&plotKey!==subtitles.key)throw new Error('原片字幕已变化，请重新分析剧情后再生成文案。');
+      let plot=String(plotAnalysis||'').trim();
+      if(!plot&&p.narrationAnalysis?.key===subtitles.key&&p.narrationAnalysis.title===name&&p.narrationAnalysis.backgroundNotes===(p.backgroundNotes||''))plot=p.narrationAnalysis.text;
+      if(!plot)plot=await narratoWriter.analyzePlot({subtitles,title:name,backgroundNotes:p.backgroundNotes||'',config,signal:task.signal,onProgress:ev=>task.onProgress({...ev,progress:0.28+(ev.progress||0)*0.34})});
+      p.narrationAnalysis={text:plot,key:subtitles.key,title:name,backgroundNotes:p.backgroundNotes||'',subtitleCount:subtitles.count,createdAt:Date.now()};
+      await task.syncProject(p);
+      const text=await narratoWriter.generateCopy({subtitles,plot,title:name,genre,customGenre,language,openingRule,originalSoundRatio:ratio,userPrompt:prompt,wordCount,config,signal:task.signal,onProgress:ev=>task.onProgress({...ev,progress:0.62+(ev.progress||0)*0.38})});
+      await fs.mkdir(scriptsDir(),{recursive:true});
+      const outFile=path.join(scriptsDir(),`创作文案-${Date.now()}.txt`);
+      await fs.writeFile(outFile,text,'utf8');
+      p.script={path:outFile,name:`${path.parse(p.source.name).name}-创作文案.txt`,text};
+      p.narrationOriginalSoundRatio=ratio;
+      await task.syncProject(p,{emitPatch:false});
+      return {text,mode:'subtitle-narrato',plot,plotKey:subtitles.key,project:await hydrate(p)};
+    },{projectId:p.id,projectName:p.name});
+  },
+  async indexAgentSource(project,{recognizeFirst=true,force=false,model='small',device='auto',backgroundNotes,indexMode='fine'}={}){
     let p=engine.validateProject(project);
     if(typeof backgroundNotes==='string')p.backgroundNotes=backgroundNotes.trim().slice(0,12000)||undefined;
     const sources=normalizeSourceListForProject(p);
@@ -627,6 +704,7 @@ const calls={
         cacheDir:analysisCache(),
         ffmpeg:engine.findTool('ffmpeg'),
         force,
+        indexMode:editingModes.indexMode(indexMode),
         signal:task.signal,
         onProgress:ev=>task.onProgress({...ev,progress:asrWeight+(ev.progress||0)*(1-asrWeight)}),
       });
@@ -701,6 +779,7 @@ const calls={
     const text=String(scriptText||p.script?.text||'').trim();
     if(!text)throw new Error('请先创作或填入解说文案。');
     return toolTask('一键配音并匹配画面',async task=>{
+      await prepareStoryRanges(p,task);
       await fs.mkdir(scriptsDir(),{recursive:true});
       const scriptFile=path.join(scriptsDir(),`创作文案-${Date.now()}.txt`);
       await fs.writeFile(scriptFile,text,'utf8');
@@ -748,21 +827,27 @@ const calls={
         await task.syncProject(p);
       }
 
-      const {virtualProject,isMulti}=virtualizeProject(p);
+      const virtual=virtualizeProject(p),isMulti=virtual.isMulti,virtualProject=storyRange.matchingView(virtual.virtualProject);
+      const mode=editingModes.editMode(matchOptions.editMode),useSubtitles=Boolean(activeConfig&&editingModes.subtitleMode(mode));
       let aiDialogueHits=null;
       if(activeConfig&&virtualProject.source?.hasAudio&&virtualProject.analysis?.source?.segments?.length){
         try{
           task.onProgress({progress:0.50,label:'正在定位原画对白时间锚点'});
-          aiDialogueHits=await require('./original-dialogue.cjs').resolveOriginalMap(virtualProject,automation.chat,activeConfig,{signal:task.signal});
+          aiDialogueHits=await resolveDialogueAnchors(virtualProject,activeConfig,task,useSubtitles);
         }catch(error){if(task.signal.aborted)throw error;}
       }
       const result=await automation.autoTimeline(virtualProject,{
         ...task,
+        plannedRowsFinal:useSubtitles,
         onProgress:ev=>task.onProgress({...ev,progress:0.52+(ev.progress||0)*0.40}),
-        arrange:activeConfig?rows=>eventPlanner.planRows(virtualProject,rows,activeConfig,analysisCache(),{
+        polish:activeConfig&&!useSubtitles?rows=>eventPlanner.polishTimelineRows(virtualProject,rows,activeConfig,path.join(analysisCache(),'continuity-review'),{...task,editMode:mode,onProgress:ev=>task.onProgress({...ev,progress:0.52+(ev.progress||0)*0.40})}):null,
+        verifyFinal:activeConfig&&!useSubtitles?(timeline,rows)=>eventPlanner.reviewFinalTimeline(virtualProject,timeline,rows,activeConfig,path.join(analysisCache(),'final-shot-review'),{...task,onProgress:ev=>task.onProgress({...ev,progress:0.52+(ev.progress||0)*0.40})}):null,
+        arrange:useSubtitles?rows=>subtitlePlanner.planRows(virtualProject,rows,activeConfig,analysisCache(),{...task,mode,aiDialogueHits,onProgress:ev=>task.onProgress({...ev,progress:0.52+(ev.progress||0)*0.36})}):activeConfig?rows=>eventPlanner.planRows(virtualProject,rows,activeConfig,analysisCache(),{
           ...task,
           concurrency:2,
           aiDialogueHits,
+          indexMode:editingModes.indexMode(matchOptions.indexMode),
+          editMode:mode,
           modelsDir:modelsDir(),
           bundledModelsDir:bundledModelsDir(),
           onProgress:ev=>task.onProgress({...ev,progress:0.52+(ev.progress||0)*0.36}),
@@ -774,7 +859,7 @@ const calls={
           result.project=recovered.project;
           result.originalDialogue={inserted:recovered.inserted,skipped:recovered.skipped};
         }catch{}
-      }else if(activeConfig&&result.originalDialogue?.skipped>0){
+      }else if(!useSubtitles&&activeConfig&&result.originalDialogue?.skipped>0){
         try{
           task.onProgress({progress:0.90,label:'正在用模型补检未命中的原画对白'});
           const recovered=await require('./original-dialogue.cjs').restoreDialogueWithModel(result.project,automation.chat,activeConfig,{signal:task.signal});
@@ -782,7 +867,9 @@ const calls={
           result.originalDialogue={inserted:recovered.inserted,skipped:recovered.skipped};
         }catch(error){if(task.signal.aborted)throw error;}
       }
-      result.project=engine.validateProject(isMulti?demapVirtualResult(p,result.project):result.project);
+      result.project=engine.validateProject(isMulti?demapVirtualResult(p,result.project):{...result.project,analysis:p.analysis});
+      enforceStoryRanges(result);
+      await guardMatchedProject(result,task,.92,.94);
       task.onProgress({progress:0.94,label:'生成时间线和镜头缩略图'});
       result.project=await hydrate(result.project,{signal:task.signal});
       if(task.signal.aborted)throw new Error('已取消任务');
@@ -811,7 +898,7 @@ const calls={
     const cleanDraftName=String(draftName||'').trim();
     return toolTask('正在导出到剪映',options=>jianying.exportToJianying({
       localAppData:process.env.LOCALAPPDATA||path.join(app.getPath('home'),'AppData/Local'),
-      generate:folder=>automation.worker({action:'draft',project:p,folder,draftName:cleanDraftName,ffmpeg:engine.findTool('ffmpeg')},options),
+      generate:folder=>automation.worker({action:'draft',project:require('./continuous-export.cjs').assignDraftRunIds(p),folder,draftName:cleanDraftName,ffmpeg:engine.findTool('ffmpeg')},options),
       register:automation.registerDraft,
     }),{projectId:p.id,projectName:p.name});
   },

@@ -147,6 +147,11 @@ function virtualizeProject(project){
         end:entry.offset+Math.max(0,Math.min(entry.source.duration,c.end)),
       };
     }),
+    ...(Array.isArray(r.segments)?{segments:r.segments.map(seg=>{
+      const entry=entries.find(e=>samePath(e.source.path,seg.sourcePath))||entries[0];
+      const {sourcePath:_sp,...rest}=seg;
+      return {...rest,start:entry.offset+seg.start,end:entry.offset+seg.end};
+    })}:{}),
   })):undefined;
   const virtualProject={
     ...project,
@@ -202,6 +207,10 @@ function demapVirtualResult(originalProject,virtualProject){
         end:Math.min(mapped.entry.source.duration,mapped.end),
       };
     }),
+    ...(Array.isArray(row.segments)?{segments:row.segments.map(seg=>{
+      const mapped=mapIntervalToPhysical(vSource,seg.start,seg.end);
+      return {...seg,sourcePath:mapped.sourcePath,start:mapped.start,end:Math.min(mapped.entry.source.duration,mapped.end)};
+    })}:{}),
   })):undefined;
   return {
     ...originalProject,

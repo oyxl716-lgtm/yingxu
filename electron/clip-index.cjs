@@ -5,7 +5,9 @@ const crypto=require('node:crypto');
 const a=require('./automation.cjs');
 const {requestJson,integer}=require('./model-json.cjs');
 
-const CLIP_INDEX_VERSION=1;
+// v2 keys include actual scene boundaries so indexes are safe to reuse after
+// an episode is reordered, excluded, or re-segmented.
+const CLIP_INDEX_VERSION=2;
 
 function indexFilePath(cacheDir,fingerprint){
   return path.join(cacheDir,`clip-index-v${CLIP_INDEX_VERSION}-${fingerprint}.npz`);
@@ -17,7 +19,9 @@ async function ensureSingleSourceClipIndex({sourcePath,duration,scenes,fingerpri
     const stat=await fs.stat(sourcePath);
     if(stat.size<65536)return null; // Skip tiny placeholder test files cleanly.
   }catch{return null;}
-  const outPath=indexFilePath(cacheDir,fingerprint);
+  if(!Array.isArray(scenes)||!scenes.length)return null;
+  const sceneKey=crypto.createHash('sha256').update(JSON.stringify(scenes.map(sc=>[sc.id,sc.start,sc.end]))).digest('hex').slice(0,16);
+  const outPath=indexFilePath(cacheDir,`${fingerprint}-${sceneKey}`);
   try{
     const existing=await fs.stat(outPath);
     if(existing.size>256)return outPath;
@@ -48,9 +52,10 @@ async function ensureClipIndex(project,scenes,cacheDir,{modelsDir,bundledModelsD
     let sceneOffset=0;
     for(const entry of virtualEntries){
       const src=entry.source;
+      const sourceScenes=(scenes||[]).filter(sc=>sc.sourceIndex===entry.index&&!sc.unindexed);
+      if(!sourceScenes.length)continue; // Never build a CLIP index for an excluded episode.
       const fp=await a.fingerprint(src.path);
-      const localScenes=(scenes||[])
-        .filter(sc=>sc.sourceIndex===entry.index)
+      const localScenes=sourceScenes
         .map((sc,id)=>({id,start:Math.max(0,sc.start-entry.offset),end:Math.max(0,sc.end-entry.offset)}));
       const idxPath=await ensureSingleSourceClipIndex({
         sourcePath:src.path,
@@ -63,7 +68,9 @@ async function ensureClipIndex(project,scenes,cacheDir,{modelsDir,bundledModelsD
         signal,
         onProgress,
       });
-      if(idxPath)entries.push({path:idxPath,offset:entry.offset,sourceIndex:entry.index,sceneOffset});
+      // The worker uses a compact local ordinal + synthetic offset. Map it back
+      // to the actual global scene ID, which can contain holes from filtering.
+      if(idxPath)entries.push({path:idxPath,offset:entry.offset,sourceIndex:entry.index,sceneOffset,sceneIds:sourceScenes.map(sc=>sc.id)});
       sceneOffset+=localScenes.length;
     }
     if(!entries.length)return null;
@@ -106,8 +113,8 @@ async function rewriteClipQueries(groups,config,{cacheDir,signal,chatImpl=a.chat
     text:(g.rows||[]).map(r=>r.text).join(' ').slice(0,120),
     context:String(g.context||'').slice(0,180),
   }));
-  const key=crypto.createHash('sha1').update(JSON.stringify([1,config.model,items.map(x=>x.text)])).digest('hex');
-  const cacheFile=cacheDir?path.join(cacheDir,`clip-queries-v1-${key}.json`):null;
+  const key=crypto.createHash('sha1').update(JSON.stringify([2,config.baseUrl,config.model,items])).digest('hex');
+  const cacheFile=cacheDir?path.join(cacheDir,`clip-queries-v2-${key}.json`):null;
   let mapping=null;
   if(cacheFile){
     try{
@@ -119,7 +126,7 @@ async function rewriteClipQueries(groups,config,{cacheDir,signal,chatImpl=a.chat
     try{
       const res=await requestJson(chatImpl,config,[{
         role:'user',
-        content:`把下面的解说词改写成适合在画面图像向量库（CLIP）里搜图的具体视觉画面关键词（只保留看得见的人物/人群/地点/天气/车辆/动作/道具，去掉“没想到、从一开始就不太平”等抽象修辞；例如“周恩来赴印尼参会”→“机场停机坪飞机代表团走下舷梯”；“枪声一响，工作人员围上来死死护住”→“室外道路持枪狙击警卫扑上围拢掩护人员”）。只返回紧凑 JSON：{"items":[{"id":0,"visual":"25字以内画面词"}]}\n待改写：${JSON.stringify(items.map(x=>({id:x.idx,text:x.text})))}`,
+        content:`将解说词转写成适合中文图像向量检索的可见人物、动作、地点、道具和表情。用上下文消解代词，但只寻找当前分句所描述的事件；不要把抽象心理、后续对白或未出现的事物当成可见事实。只返回紧凑 JSON：{"items":[{"id":0,"visual":"25字以内画面词"}]}\n待改写：${JSON.stringify(items.map(x=>({id:x.idx,text:x.text,context:x.context})))}`,
       }],{
         signal,
         maxTokens:2048,
@@ -170,7 +177,21 @@ async function queryGroupsWithClip(clipIndex,groups,{signal,topK=6,minSeparation
     ...(clipIndex.modelsDir?{modelsDir:clipIndex.modelsDir}:{}),
     ...(clipIndex.bundledModelsDir?{bundledModelsDir:clipIndex.bundledModelsDir}:{}),
   },{signal});
-  const matches=Array.isArray(res?.matches)?res.matches:[];
+  const sceneMap=new Map();
+  for(const entry of clipIndex.indexes){
+    if(Array.isArray(entry.sceneIds))entry.sceneIds.forEach((id,i)=>sceneMap.set(entry.sceneOffset+i,id));
+  }
+  const remap=id=>sceneMap.size?(sceneMap.get(Number(id))??null):Number(id);
+  const matches=(Array.isArray(res?.matches)?res.matches:[]).map(hit=>{
+    if(!hit||typeof hit!=='object')return {ranges:[],sceneScores:{}};
+    const ranges=(hit.ranges||[]).map(h=>({...h,sceneId:remap(h.sceneId)})).filter(h=>Number.isInteger(h.sceneId));
+    const sceneScores={};
+    for(const [id,value] of Object.entries(hit.sceneScores||{})){
+      const mapped=remap(id);
+      if(Number.isInteger(mapped)&&Number.isFinite(value))sceneScores[mapped]=Math.max(sceneScores[mapped]??-Infinity,value);
+    }
+    return {ranges,sceneScores};
+  });
   groups.forEach((group,i)=>{
     const hit=matches[i];
     if(!hit)return;

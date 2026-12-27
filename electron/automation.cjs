@@ -340,6 +340,7 @@ function connectTransitions(project,rows){
   const hitsReserved=(s,e)=>reserved.some(r=>overlap(s,e,r.start,r.end)>0.35);
   for(let i=0;i<rows.length;i++){
     const row=rows[i];if(!row.weak)continue;
+    const previousSelection=row.candidates[row.selected];
     const length=row.voiceEnd-row.voiceStart,previous=rows[i-1],next=rows.slice(i+1).find(r=>!r.weak);
     const sameParagraphPrev=Boolean(previous&&!previous.weak&&(!row.scriptText||!previous.scriptText||previous.scriptText===row.scriptText));
     const nextIndex=rows.findIndex((r,idx)=>idx>i&&!r.weak);
@@ -399,18 +400,20 @@ function connectTransitions(project,rows){
       // Review indices refer to the earlier candidates; retain the reason without a stale index.
       if(row.review)row.review={...row.review,index:-1};
     }
+    if(row.candidates[row.selected]!==previousSelection)delete row.segments;
+    if(row.evidence!=='missing')row.evidence='related';
   }
   return rows;
 }
 
-async function autoTimeline(project,{review,locate,recover,arrange,signal,onProgress=()=>{}}={}){
+async function autoTimeline(project,{review,locate,recover,arrange,polish,verifyFinal,plannedRowsFinal=false,signal,onProgress=()=>{}}={}){
   const voiceEnvelope=await loadVoiceEnvelope(project);
   const rows=matchProject(project,voiceEnvelope);
   const sceneIndex=require('./scene-index.cjs');
   rows.forEach((row,i)=>{
     row.previousText=rows[i-1]?.text||'';row.nextText=rows[i+1]?.text||'';
-    const visual=sceneIndex.sceneCandidates(project,row);
-    row.candidates=[...visual.slice(0,2),...row.candidates].filter((c,i,all)=>all.findIndex(p=>Math.abs(p.start-c.start)<.5)===i).slice(0,4);
+    const visual=sceneIndex.sceneCandidates(project,row).filter(c=>require('./story-range.cjs').allowed(project.source,c.start,c.end));
+    row.candidates=[...visual.slice(0,2),...row.candidates].filter((c,i,all)=>require('./story-range.cjs').allowed(project.source,c.start,c.end)&&all.findIndex(p=>Math.abs(p.start-c.start)<.5)===i).slice(0,4);
   });
   const duration=project.source.duration;
   let modelReviewed=0,modelFailed=false,reviewed=0,modelError='',workflow;
@@ -457,6 +460,9 @@ async function autoTimeline(project,{review,locate,recover,arrange,signal,onProg
   }
   let previous=null,weakCount=0;
   for(const row of rows){
+    // The subtitle planner already gives each row a checked, non-overlapping
+    // physical interval. Do not move provisional rows into reserved dialogue.
+    if(plannedRowsFinal&&arrange){if(row.weak)weakCount++;continue;}
     const length=row.voiceEnd-row.voiceStart;
     const verified=row.review?.index>=0;
     if(!verified&&row.candidates.length){
@@ -480,19 +486,34 @@ async function autoTimeline(project,{review,locate,recover,arrange,signal,onProg
       const start=Math.max(0,Math.min(duration-Math.min(length,duration),before?before.start+previous.voiceEnd-previous.voiceStart:0));
       row.candidates=[{start,end:Math.min(duration,start+length),text:'原片邻近画面',score:0,method:'fallback'}];
     }
-    row.weak=row.review?.index===-1||(!verified&&row.candidates[row.selected].score<.14);
+    row.weak=row.needsReview===true||row.review?.index===-1||(!verified&&row.candidates[row.selected].score<.14);
     if(row.weak)weakCount++;
-    row.confirmed=true;
+    row.needsReview=row.weak;
+    row.confirmed=!row.weak;
     previous=row;
   }
   if(signal?.aborted)throw new Error('已取消任务');
   if(review&&modelReviewed===0&&modelFailed)throw new Error(`AI 看图失败：${modelError}。原时间线已保留。`);
-  connectTransitions(project,rows);
+  if(!plannedRowsFinal)connectTransitions(project,rows);
   if(!arrange){
     const originalDialogue=require('./original-dialogue.cjs');
     require('./event-planner.cjs').stabilizeMatches(project,rows,project.analysis?.scenes||[],originalDialogue.collectReservedIntervals(project));
   }
-  const result=buildTimeline({...project,matches:rows},rows);
+  for(const row of rows)if(row.needsReview){row.weak=true;row.confirmed=false;}
+  if(polish){
+    const quality=await polish(rows);
+    if(quality)workflow={...workflow,continuity:quality};
+  }
+  const result=buildTimeline({...project,matches:rows},rows,{allowProvisional:true});
+  if(verifyFinal){
+    const finalAudit=await verifyFinal(result,rows);
+    if(finalAudit)workflow={...workflow,finalAudit};
+  }
+  weakCount=(result.matches||[]).filter(r=>r.needsReview||r.weak).length;
+  if(workflow?.continuity){
+    const {before,after,smoothed,recovered}=workflow.continuity;
+    result.qualityReport={jumpCutsBefore:before.discontinuities,jumpCutsAfter:after.discontinuities,withinFlowBefore:before.withinFlow,withinFlowAfter:after.withinFlow,continuousRuns:after.continuousRuns,longestRunSeconds:after.longestRunSeconds,smoothed,recovered,needsReview:weakCount};
+  }
   delete result._plannedScenes;delete result._reservedIntervals;
   delete project._plannedScenes;delete project._reservedIntervals;
   if(!result.clips.length)throw new Error('配音太短，无法生成时间线。');
@@ -528,11 +549,11 @@ async function recoverCandidates(project,row,config,cacheDir,{signal}={}){
   const review=await reviewCandidates(project,{...row,candidates},config,cacheDir,{signal});
   return {candidates,review};
 }
-function buildTimeline(project,matches){
+function buildTimeline(project,matches,{allowProvisional=false}={}){
   if(!Array.isArray(matches)||!matches.length)throw new Error('还没有匹配结果。');
   const clips=[];
   const pushPiece=(row,cand,framesNeeded)=>{
-    let remaining=framesNeeded;
+    const remaining=framesNeeded;
     const candidateSrc=cand.sourcePath?clipSource(project,cand):null;
     const activeSource=candidateSrc||project.source;
     const resolved=resolveVirtualTime(activeSource,cand.start);
@@ -540,54 +561,34 @@ function buildTimeline(project,matches){
     const boundEnd=candidateSrc?activeSource.duration:resolved.end;
     const boundMinFrames=Math.ceil(boundStart*30-1e-6);
     const boundMaxFrames=Math.floor(boundEnd*30+1e-6);
-    const segFrames=Math.max(1,boundMaxFrames-boundMinFrames);
+    const segFrames=Math.max(0,boundMaxFrames-boundMinFrames);
+    if(framesNeeded<=0)return;
+    if(framesNeeded>segFrames)throw new Error('单段配音长于原片可用时长；请增加相关原片或拆分解说，不能自动变速或循环画面。');
     const first=Math.max(boundMinFrames,Math.min(boundMaxFrames-Math.min(remaining,segFrames),Math.round(cand.start*30)))/30;
-    const explicitSpeed=Number.isFinite(cand.speed)&&cand.speed>=0.5&&cand.speed<0.999?cand.speed:null;
     const evidence=['direct','related','missing'].includes(row.evidence)?row.evidence:(cand.method==='fallback'||row.review?.index===-1?'missing':(row.weak?'related':'direct'));
     const clipMeta={
       ...(Number.isInteger(row.sentenceId)?{sentenceId:row.sentenceId}:{}),
       evidence,
     };
-    if(explicitSpeed&&Number.isInteger(cand.durationFrames)&&cand.durationFrames>0){
-      const srcFrames=Math.max(1,Math.min(segFrames,Math.round((cand.end-cand.start)*30)));
-      const speedVal=Number((srcFrames/cand.durationFrames).toFixed(4));
-      clips.push({
-        id:engine.id(),start:first,end:Math.min(boundEnd,first+srcFrames/30),
-        durationFrames:cand.durationFrames,
-        ...(Math.abs(speedVal-1)>1e-3?{speed:speedVal,durationMethod:'slow'}:{durationMethod:'normal'}),
-        label:row.text.slice(0,20),...(candidateSrc?{sourcePath:candidateSrc.path}:{}),matchId:row.id,weak:row.weak===true,...clipMeta
-      });
-      if(clips.length>500)throw new Error('生成的片段超过 500 段，请缩短配音。');
-      return;
-    }
-    let source=first;
-    // Loop only when the selected interval reaches the physical end of the source.
-    while(remaining>0){
-      const frames=Math.min(remaining,Math.floor((boundEnd-source)*30+1e-6));
-      if(frames<=0)throw new Error('选中的画面超出原片范围。');
-      const length=frames/30;
-      clips.push({id:engine.id(),start:source,end:source+length,durationMethod:Array.isArray(row.segments)&&row.segments.length>=2?'stitch':'normal',label:row.text.slice(0,20),...(candidateSrc?{sourcePath:candidateSrc.path}:{}),matchId:row.id,weak:row.weak===true,...clipMeta});
-      if(clips.length>500)throw new Error('生成的片段超过 500 段，请缩短配音。');
-      remaining-=frames;source=first;
-    }
+    // Generated video always runs at 1.0x. Do not repeat a physical interval
+    // or set a target duration different from its source duration.
+    clips.push({id:engine.id(),start:first,end:first+remaining/30,durationMethod:Array.isArray(row.segments)&&row.segments.length>=2?'stitch':'normal',label:row.text.slice(0,20),...(candidateSrc?{sourcePath:candidateSrc.path}:{}),matchId:row.id,weak:row.weak===true,...clipMeta});
+    if(clips.length>500)throw new Error('生成的片段超过 500 段，请缩短配音。');
   };
   for(const row of matches){
-    if(!row.confirmed)throw new Error('请先确认每段配音的候选画面。');
+    if(!row.confirmed&&!allowProvisional)throw new Error('请先确认每段配音的候选画面。');
     const candidate=row.candidates[row.selected];
     if(!candidate||!Number.isFinite(candidate.start))throw new Error('候选画面无效，请重新检索。');
     const totalFrames=Math.round(row.voiceEnd*30)-Math.round(row.voiceStart*30);
     if(!Number.isFinite(totalFrames)||totalFrames<0)throw new Error('配音时间无效。');
     if(Array.isArray(row.segments)&&row.segments.length>=2){
-      const firstSeg=row.segments[0],secondSeg=row.segments[1];
-      const f1=Number.isInteger(firstSeg.durationFrames)&&firstSeg.durationFrames>0
-        ?Math.min(totalFrames-1,firstSeg.durationFrames)
-        :Math.max(1,Math.min(totalFrames-1,Math.round((firstSeg.end-firstSeg.start)*30)));
-      const f2=totalFrames-f1;
-      if(f1>0&&f2>0){
-        pushPiece(row,firstSeg,f1);
-        pushPiece(row,{...secondSeg,durationFrames:f2},f2);
-        continue;
-      }
+      const parts=row.segments.map(seg=>({seg,frames:Number.isInteger(seg.durationFrames)&&seg.durationFrames>0?seg.durationFrames:Math.round((seg.end-seg.start)*30)}));
+      const valid=parts.every(({seg,frames})=>frames>0&&Math.round((seg.end-seg.start)*30)>=frames&&(!seg.speed||Math.abs(seg.speed-1)<1e-3))&&parts.reduce((sum,p)=>sum+p.frames,0)===totalFrames;
+      if(valid){for(const {seg,frames} of parts)pushPiece(row,seg,frames);continue;}
+      // A legacy stretched or incomplete montage is not silently replayed.
+      if(!allowProvisional)throw new Error('旧版拼接含有变速或时长不足，请重新匹配该段。');
+      row.needsReview=true;row.weak=true;row.confirmed=false;row.evidence='related';
+      row.review={index:-1,reason:'原速拼接时长不足，使用待核验的连续画面'};
     }
     pushPiece(row,candidate,totalFrames);
   }
@@ -629,7 +630,7 @@ function apiErrorFromPayload(obj){
 async function readChatStream(response,onDelta,onChunk){
   const reader=response.body.getReader();
   const decoder=new TextDecoder('utf-8');
-  let buffer='',text='',reasoningChars=0,rawText='',finishReason='',sawDone=false;
+  let buffer='',text='',reasoningChars=0,rawText='',finishReason='',sawDone=false,usage=null;
   const handleLine=line=>{
     const trimmed=line.trim();
     if(!trimmed||trimmed.startsWith(':'))return;
@@ -638,6 +639,7 @@ async function readChatStream(response,onDelta,onChunk){
     if(!payload)return;
     if(payload==='[DONE]'){sawDone=true;onChunk?.();return;}
     let chunk;try{chunk=JSON.parse(payload);}catch{return;}
+    if(chunk?.usage)usage=chunk.usage;
     const chunkError=apiErrorFromPayload(chunk);
     if(chunkError)throw chunkError;
     const choice=chunk?.choices?.[0];
@@ -676,13 +678,14 @@ async function readChatStream(response,onDelta,onChunk){
       if(payloadError)throw payloadError;
       const fallback=data?.choices?.[0]?.message?.content;
       if(typeof fallback==='string'){
-        return {text:fallback,reasoningChars,finishReason:data?.choices?.[0]?.finish_reason||finishReason,sawDone:true};
+        return {text:fallback,reasoningChars,finishReason:data?.choices?.[0]?.finish_reason||finishReason,sawDone:true,usage:data.usage||usage};
       }
     }
   }
-  return {text,reasoningChars,finishReason,sawDone};
+  return {text,reasoningChars,finishReason,sawDone,usage};
 }
 async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,temperature=.1,onRateLimit,onRetry,onDelta,onFinish,stream=false,jsonObject=false,reasoningEffort='',firstByteTimeoutMs,streamIdleTimeoutMs}={}){
+  const ledger=require('./usage-ledger.cjs');
   if(!config.baseUrl||!config.model)throw new Error('请先填写模型服务地址和模型名称。');
   const retryStatuses=new Set([408,429,500,502,503,504,520,521,522,523,524]);
   const backoffs=[1500,4000,8000];
@@ -691,6 +694,7 @@ async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,tempe
   let useJsonObject=Boolean(jsonObject)&&!disabled.responseFormat;
   let useReasoning=Boolean(reasoningEffort)&&!disabled.reasoningEffort;
   let useStream=Boolean(stream);
+  let useStreamUsage=Boolean(useStream&&ledger.storage.getStore())&&!disabled.streamUsage;
   let currentMaxTokens=Number(disabled.maxTokensCap&&maxTokens>disabled.maxTokensCap?disabled.maxTokensCap:maxTokens)||4000;
   let compatRetries=0,timeoutRetries=0;
   const hasInlineVideo=Array.isArray(messages)&&messages.some(m=>Array.isArray(m?.content)&&m.content.some(p=>p?.type==='image_url'&&String(p.image_url?.url||'').startsWith('data:video/')));
@@ -699,7 +703,7 @@ async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,tempe
   const idleTimeoutMs=Math.max(50,Number(streamIdleTimeoutMs)||60000);
   for(let attempt=0;attempt<4;attempt++){
     signal?.throwIfAborted();
-    let idleTimer=null;
+    let idleTimer=null,account=null;
     try{
       const timeoutCtrl=new AbortController();
       const resetIdle=(ms=useStream?connectTimeoutMs:defaultNonStreamMs)=>{
@@ -710,10 +714,11 @@ async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,tempe
       const abort=signal?AbortSignal.any([signal,timeoutCtrl.signal]):timeoutCtrl.signal;
       const payload={
         model:config.model,messages,temperature,max_tokens:currentMaxTokens,
-        ...(useStream?{stream:true}:{}),
+        ...(useStream?{stream:true,...(useStreamUsage?{stream_options:{include_usage:true}}:{})}:{}),
         ...(useJsonObject?{response_format:{type:'json_object'}}:{}),
         ...(useReasoning?{reasoning_effort:reasoningEffort}:{}),
       };
+      account=ledger.begin(config);
       const response=await fetchImpl(endpoint(config.baseUrl),{method:'POST',redirect:'error',signal:abort,
         headers:{'Content-Type':'application/json',...(config.apiKey?{Authorization:`Bearer ${config.apiKey}`}:{})},
         body:JSON.stringify(payload)});
@@ -721,7 +726,9 @@ async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,tempe
         if((response.status===400||response.status===422)&&(useJsonObject||useReasoning||useStream||currentMaxTokens>8192)&&compatRetries<4){
           let detail='';try{detail=typeof response.text==='function'?await response.text():'';}catch{}
           const lower=String(detail).toLowerCase();
-          if(/max_tokens|max_completion_tokens|token/.test(lower)&&currentMaxTokens>8192){
+          if(useStreamUsage&&/stream_options|include_usage|unsupported.*stream/.test(lower)){
+            useStreamUsage=false;disabled.streamUsage=true;unsupportedChatParams.set(paramKey,disabled);
+          }else if(/max_tokens|max_completion_tokens|token/.test(lower)&&currentMaxTokens>8192){
             currentMaxTokens=currentMaxTokens>16384?16384:8192;
             disabled.maxTokensCap=currentMaxTokens;unsupportedChatParams.set(paramKey,disabled);
           }else if(useStream&&/stream/.test(lower)){
@@ -745,6 +752,7 @@ async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,tempe
       if(useStream&&response.body&&typeof response.body.getReader==='function'&&!contentType.includes('application/json')){
         resetIdle(idleTimeoutMs);
         const streamed=await readChatStream(response,onDelta,()=>resetIdle(idleTimeoutMs));
+        ledger.end(account,true,{usage:streamed.usage});
         if(timeoutCtrl.signal.aborted)throw timeoutCtrl.signal.reason||Object.assign(new Error('模型响应超时'),{name:'TimeoutError'});
         if(!streamed.text)throw Object.assign(new Error('模型流式返回为空，请重试或检查模型名称。'),{retryable:true});
         onFinish?.({finishReason:streamed.finishReason,sawDone:streamed.sawDone,reasoningChars:streamed.reasoningChars,totalChars:streamed.text.length});
@@ -752,6 +760,7 @@ async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,tempe
       }
       let data;try{data=await response.json();}catch{throw new Error('模型服务没有返回 JSON，请检查是否填写了 API 地址。');}
       const payloadError=apiErrorFromPayload(data);
+      ledger.end(account,!payloadError,data);
       if(payloadError)throw payloadError;
       const text=data.choices?.[0]?.message?.content;
       if(typeof text!=='string')throw new Error('模型服务没有返回可读取的文本。');
@@ -770,6 +779,7 @@ async function chat(config,messages,{signal,fetchImpl=fetch,maxTokens=4000,tempe
       onRetry?.({attempt:attempt+1,maxAttempts:isTimeout?2:4,error,fallbackNonStream:isTimeout&&stream&&!useStream});
       await require('node:timers/promises').setTimeout(error.retryMs||backoffs[attempt]||4000,undefined,{signal});
     }finally{
+      ledger.end(account,false,null);
       if(idleTimer)clearTimeout(idleTimer);
     }
   }

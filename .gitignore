@@ -8,3 +8,11 @@ workers/__pycache__/
 *.log
 .local/
 *.yingxu
+release-mapfix/
+/docs/desktop-launch-target.md
+.env
+.env.*
+!.env.example
+*.pem
+*.pfx
+*.key

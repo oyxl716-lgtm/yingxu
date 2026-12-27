@@ -34,7 +34,7 @@ function parseScript(text) {
   for (const raw of String(text || '').split(/\n+/)) {
     const line = raw.trim();
     if (!line) continue;
-    const wrappedMarker = /^[【\[（(]\s*(?:原画|原声|原片对白|原片原声)\s*[：:]\s*(.+?)\s*[】\]）)]$/.exec(line);
+    const wrappedMarker = /^[【\[（(]\s*(?:原画|原声|原片对白|原片原声)\s*[：:]\s*(.*?)\s*[】\]）)]$/.exec(line);
     const marker = wrappedMarker
       ? [line, wrappedMarker[1]]
       : /^(?:[【\[（(](?:原画|原声|原片对白|原片原声)[】\]）)]\s*[:：]?|(?:原画|原声|原片对白|原片原声)\s*(?:[:：]|$))\s*(.*)$/.exec(line);

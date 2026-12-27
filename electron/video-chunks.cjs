@@ -271,7 +271,7 @@ async function analyzeChunkShots({chunk,totalChunks,scenesInChunk,dialogueInChun
     try{
       const saved=JSON.parse(await fs.readFile(chunkFile,'utf8'));
       if(saved&&typeof saved.summary==='string'&&saved.summary.trim()&&Array.isArray(saved.shots)){
-        return {...saved,fromCache:true};
+        require('./usage-ledger.cjs').cacheHit();return {...saved,fromCache:true};
       }
     }catch{}
   }

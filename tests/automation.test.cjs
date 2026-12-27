@@ -158,7 +158,8 @@ test('automatic editing requires no confirmations, fills unmatched narration and
     segments:[{start:0,end:8,text:'欢迎来外交部工作'},{start:8,end:16,text:'火星太空飞船'},{start:16,end:20,text:'新一段解说'}]}};
   const result=await automation.autoTimeline(p);assert.ok(result.project.clips.length>=3);assert.ok(result.weakCount>=1);
   assert.ok(Math.abs(result.project.clips.reduce((n,c)=>n+c.end-c.start,0)-20)<1/30);
-  assert.ok(result.project.matches.every(r=>r.confirmed));assert.ok(result.project.clips.every(c=>c.matchId));
+  assert.ok(result.project.matches.some(r=>r.needsReview&&!r.confirmed));assert.ok(result.project.clips.every(c=>c.matchId));
+  assert.ok(result.project.clips.every(c=>!c.speed||c.speed===1));
   const ai=await automation.autoTimeline(p,{locate:async rows=>rows.map(()=>40),review:async()=>({index:0,reason:'可见人物动作'})});
   assert.equal(ai.modelReviewed,3);assert.equal(ai.project.clips[0].start,40);assert.equal(ai.weakCount,0);
   const expanded=await automation.autoTimeline(p,{review:async()=>({index:-1,reason:'动作不在候选中'}),recover:async()=>({

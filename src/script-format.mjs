@@ -3,11 +3,11 @@ const NON_DIALOGUE_SPEAKERS=/^(?:旁白|解说|解说词|画外音|文案|注|�
 export function parseScriptSummary(text=''){
   const lines=String(text||'').split(/\n+/);
   let original=false,expectingFirstLine=false,originalQuotes=0,narrationBlocks=0;
-  const narrationLines=[];
+  const narrationLines=[],originalLines=[];
   for(const raw of lines){
     const line=raw.trim();
     if(!line)continue;
-    const wrappedMarker=/^[【\[（(]\s*(?:原画|原声|原片对白|原片原声)\s*[：:]\s*(.+?)\s*[】\]）)]$/.exec(line);
+    const wrappedMarker=/^[【\[（(]\s*(?:原画|原声|原片对白|原片原声)\s*[：:]\s*(.*?)\s*[】\]）)]$/.exec(line);
     const marker=wrappedMarker
       ?[line,wrappedMarker[1]]
       :/^(?:[【\[（(](?:原画|原声|原片对白|原片原声)[】\]）)]\s*[:：]?|(?:原画|原声|原片对白|原片原声)\s*(?:[:：]|$))\s*(.*)$/.exec(line);
@@ -16,21 +16,23 @@ export function parseScriptSummary(text=''){
     const quote=/^(?:([^：:，,。！？!?、；;“「"'『\s][^：:，,。！？!?、；;“「"'『]{0,15})[：:]\s*)?(?:[“「『](.*)[”」』]|"(.*)"|'(.*)')\s*$/.exec(value);
     if(original&&quote&&!NON_DIALOGUE_SPEAKERS.test((quote[1]||'').trim())){
       const spoken=(quote[2]??quote[3]??quote[4]??'').trim();
-      if(spoken){originalQuotes++;expectingFirstLine=false;continue;}
+      if(spoken){originalQuotes++;originalLines.push(spoken);expectingFirstLine=false;continue;}
     }
     const speakerLine=original?/^([^：:，,。！？!?、；;“「"'『\s][^：:，,。！？!?、；;“「"'『]{0,15})[：:]\s*(.+)$/.exec(value):null;
     if(original&&speakerLine&&!NON_DIALOGUE_SPEAKERS.test(speakerLine[1].trim())){
-      originalQuotes++;expectingFirstLine=false;continue;
+      originalQuotes++;originalLines.push(speakerLine[2].trim());expectingFirstLine=false;continue;
     }
     if(original&&(marker||expectingFirstLine)&&!/^旁白[：:]|^解说[：:]/.test(value)){
-      originalQuotes++;expectingFirstLine=false;continue;
+      originalQuotes++;originalLines.push(value);expectingFirstLine=false;continue;
     }
     original=false;
     expectingFirstLine=false;
     narrationBlocks++;
     narrationLines.push(value);
   }
-  return {originalQuotes,narrationBlocks,narrationText:narrationLines.join('\n\n')};
+  const count=lines=>lines.reduce((total,line)=>total+[...line.replace(/\s/g,'')].length,0);
+  const narrationChars=count(narrationLines),originalChars=count(originalLines);
+  return {originalQuotes,narrationBlocks,narrationText:narrationLines.join('\n\n'),narrationChars,originalChars,totalChars:narrationChars+originalChars};
 }
 
 export function extractWordCountFromPrompt(text=''){

@@ -35,7 +35,7 @@ test('clipIndex.rewriteClipQueries converts narration into visual CLIP terms and
 });
 
 test('media_worker status reports bundled Chinese-CLIP and runs real clip_index + clip_query end-to-end',async()=>{
-  const bundledModelsDir=path.resolve('build-resources/models');
+  const bundledModelsDir=path.resolve(__dirname,'../build-resources/models');
   const st=await automation.worker({action:'status',ffmpeg:engine.findTool('ffmpeg'),bundledModelsDir});
   assert.equal(st.clip,true,'Chinese-CLIP model should be detected in build-resources/models');
 

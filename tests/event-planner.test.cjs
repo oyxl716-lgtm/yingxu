@@ -290,7 +290,7 @@ test('original dialogue anchor brackets keep silent action scenes in-sequence in
   assert.equal(rows[0].candidates[0].start,166);
 });
 
-test('character alias gating blocks cross-cut spillover onto wrong character and Way B stitches/slows cleanly',async()=>{
+test('character alias gating and original-speed montage keep source speed and narration length',async()=>{
   const engine=require('../electron/engine.cjs');
   const automation=require('../electron/automation.cjs');
   const narration=require('../electron/narration.cjs');
@@ -338,10 +338,10 @@ test('character alias gating blocks cross-cut spillover onto wrong character and
   }
   // r1 chose 662.0 (father); cont (~659.0) crosses into Xiaohuan shot 1, so stabilizeMatches must keep 662.0!
   assert.ok(rows[1].candidates[0].start>=662.0&&rows[1].candidates[0].start<665.0,'r1 must NOT drag onto Xiaohuan cont');
-  // r2 needs 2.5s on a 2.0s clean father shot (670-672) with only Xiaohuan after -> Way B slows cleanly >= 0.80x without entering 672-676!
+  // r2 needs 2.5s on a 2.0s clean father shot; use related footage instead of changing speed.
   assert.equal(rows[2].candidates[0].start,670.0);
-  assert.ok(rows[2].candidates[0].end<=672.01,'r2 must not bleed past 672.0 into Xiaohuan shot');
-  assert.ok(rows[2].candidates[0].speed>=0.80&&rows[2].candidates[0].speed<1,'r2 must apply subtle slow-mo >=0.80x');
+  assert.ok(!rows[2].candidates[0].speed||rows[2].candidates[0].speed===1,'r2 must not slow down');
+  assert.ok(rows[2].segments?.every(s=>charMatch.intervalSubjectCoverage(s.start,s.end,subjects[2],scenes,dir).subjectRatio>=0.8)||rows[2].needsReview,'unverified continuation must be marked');
 
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'yingxu-wayb-'));
   try{
@@ -350,20 +350,18 @@ test('character alias gating blocks cross-cut spillover onto wrong character and
     await engine.run(ffmpeg,['-hide_banner','-loglevel','error','-y','-f','lavfi','-i','sine=frequency=440:duration=6.5','-c:a','pcm_s16le',voice]);
     project.source=await engine.probe(src);
     project.voice=await engine.probe(voice);
-    const tl=automation.buildTimeline({...project,matches:rows},rows);
+    const tl=automation.buildTimeline({...project,matches:rows},rows,{allowProvisional:true});
     assert.equal(narration.auditTimeline(tl).narrationFrames,195);
+    assert.ok(tl.clips.every(c=>!c.speed||c.speed===1));
     const exported=await engine.exportVideo(tl,outMp4);
     assert.ok(Math.abs(exported.duration-6.5)<0.15,`exported Way B video duration (${exported.duration}) must match 6.5s voiceover`);
-    const draftPy=path.resolve(__dirname,'../workers/media_worker.py');
-    const draftReq=path.join(root,'draft_req.json');
     const draftOut=path.join(root,'drafts');
-    await fs.writeFile(draftReq,JSON.stringify({action:'draft',project:tl,folder:draftOut,ffmpeg}),'utf8');
-    await engine.run(automation.python(),[draftPy,draftReq]);
+    await automation.worker({action:'draft',project:tl,folder:draftOut,ffmpeg});
     const folders=await fs.readdir(draftOut);
     const content=JSON.parse(await fs.readFile(path.join(draftOut,folders[0],'draft_content.json'),'utf8'));
     const segs=content.tracks.find(tr=>tr.name==='原片画面').segments;
-    const slowedSeg=segs.find(sg=>sg.speed<0.99);
-    assert.ok(slowedSeg&&Math.abs(slowedSeg.target_timerange.duration-2500000)<5000,'Jianying draft must preserve exact timeline duration with gentle speed');
+    assert.ok(segs.every(sg=>Math.abs(sg.speed-1)<0.001),'Jianying draft must retain original playback speed');
+    assert.ok(Math.abs(segs.reduce((n,sg)=>n+sg.target_timerange.duration,0)-6500000)<5000,'Jianying draft must preserve exact voice duration');
   }finally{
     await fs.rm(root,{recursive:true,force:true});
   }

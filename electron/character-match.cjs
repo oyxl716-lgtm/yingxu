@@ -90,7 +90,7 @@ function buildCharacterDirectory(project, scenes = [], cacheDir = null) {
       const fam = COMMON_SURNAME_FAMILY.exec(n);
       if (!fam) continue;
       const childId = aliasToId.get(fam[1]);
-      if (!childId || !idToAliases.has(childId)) continue;
+      if (!childId || childId === id || !idToAliases.has(childId)) continue;
       const suffix = n.endsWith('爹') || n.endsWith('父') || n.endsWith('父亲') ? ['她爹', '他爹', '爹', '父亲'] : ['她娘', '他娘', '娘', '母亲'];
       for (const childAlias of idToAliases.get(childId)) {
         for (const sf of suffix) {

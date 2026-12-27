@@ -27,6 +27,9 @@ export function editTimeline(project,action){
     const updated={...c,start,end};
     delete updated.durationFrames;delete updated.speed;
     clips[i]=updated;
+  }else if(action.type==='confirm'){
+    if(!c.weak)return project;
+    clips[i]={...c,weak:false};
   }else if(action.type==='replace'){
     const duration=c.end-c.start;
     const nextPath=action.sourcePath||c.sourcePath;
@@ -38,8 +41,26 @@ export function editTimeline(project,action){
   }else throw new Error('不支持的镜头操作');
   if(clips.length>500)throw new Error('最多支持 500 个镜头');
   let matches=project.matches;
+  if(action.type==='confirm'&&c.matchId&&matches){
+    matches=matches.map(row=>{
+      if(row.id!==c.matchId)return row;
+      const pending=clips.some(part=>part.matchId===row.id&&part.audioRole!=='original'&&part.weak===true);
+      const index=Number.isInteger(row.selected)?row.selected:0;
+      return {...row,confirmed:!pending,weak:pending,needsReview:pending,candidates:row.candidates.map((cand,j)=>!pending&&j===index?{...cand,reviewStatus:'manual'}:cand),review:{index:pending?-1:index,reason:pending?'仍有其他拼接镜头需要核验':'用户已确认当前画面'}};
+    });
+  }
   if(action.type==='replace'&&c.matchId&&matches){
-    matches=matches.map(row=>{if(row.id!==c.matchId)return row;const index=row.candidates.findIndex(candidate=>Math.abs(candidate.start-action.start)<.05);return index<0?row:{...row,selected:index,confirmed:true,weak:false};});
+    matches=matches.map(row=>{
+      if(row.id!==c.matchId)return row;
+      const index=row.candidates.findIndex(candidate=>Math.abs(candidate.start-action.start)<.05&&(!action.sourcePath||candidate.sourcePath===action.sourcePath));
+      if(index<0)return row;
+      const parts=clips.filter(part=>part.matchId===row.id&&part.audioRole!=='original');
+      const pending=parts.some(part=>part.weak===true);
+      const candidates=row.candidates.map((candidate,i)=>i===index?{...candidate,reviewStatus:'manual'}:candidate);
+      return {...row,candidates,selected:index,confirmed:!pending,weak:pending,needsReview:pending,
+        review:{index:pending?-1:index,reason:pending?'仍有其他拼接镜头需要核验':'用户已手动采用画面'},
+        segments:parts.length>1?parts.map(part=>({start:part.start,end:part.end,durationFrames:Math.round((part.end-part.start)*30),...(part.sourcePath?{sourcePath:part.sourcePath}:{})})):undefined};
+    });
   }
   return {...project,clips,...(matches?{matches}:{})};
 }

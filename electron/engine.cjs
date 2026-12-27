@@ -112,6 +112,7 @@ function cleanMediaItem(item) {
   const next={...item};
   delete next.url;
   delete next.posterUrl;
+  const r=next.storyRange;if(r){if(!Number.isFinite(r.start)||!Number.isFinite(r.end)||r.start<0||r.end<=r.start||r.end>next.duration+.01||!['manual','verified','repeat-audio'].includes(r.method))delete next.storyRange;else next.storyRange={start:r.start,end:Math.min(r.end,next.duration),method:r.method,...(r.method==='repeat-audio'?{head:r.head===true,tail:r.tail===true}:{})};}
   return next;
 }
 function validateProject(input) {
@@ -165,6 +166,10 @@ function validateProject(input) {
   if(input.dialogueReport&&['requested','inserted','skipped'].every(k=>Number.isInteger(input.dialogueReport[k])&&input.dialogueReport[k]>=0&&input.dialogueReport[k]<=500)){
     p.dialogueReport=Object.fromEntries(['requested','inserted','skipped'].map(k=>[k,input.dialogueReport[k]]));
   }
+  const reportKeys=['jumpCutsBefore','jumpCutsAfter','withinFlowBefore','withinFlowAfter','continuousRuns','smoothed','recovered','needsReview'];
+  if(input.qualityReport&&reportKeys.every(k=>Number.isInteger(input.qualityReport[k])&&input.qualityReport[k]>=0&&input.qualityReport[k]<=2000)&&Number.isFinite(input.qualityReport.longestRunSeconds)&&input.qualityReport.longestRunSeconds>=0){
+    p.qualityReport={...Object.fromEntries(reportKeys.map(k=>[k,input.qualityReport[k]])),longestRunSeconds:input.qualityReport.longestRunSeconds};
+  }
   if(input.analysis){
     const {cleanTranscript}=require('./automation.cjs');
     const totalSourcesDuration=p.sources.reduce((s,v)=>s+(Number(v.duration)||0),0)||(p.source?.duration||0);
@@ -179,6 +184,7 @@ function validateProject(input) {
       ?{
         fingerprint:String(input.analysis.sourceIndex.fingerprint||'').slice(0,128),
         mode:String(input.analysis.sourceIndex.mode||'chapters').slice(0,40),
+        indexMode:input.analysis.sourceIndex.indexMode==='normal'?'normal':'fine',
         model:String(input.analysis.sourceIndex.model||'').slice(0,120),
         createdAt:Number(input.analysis.sourceIndex.createdAt)||Date.now(),
         ...(typeof input.analysis.sourceIndex.overview==='string'&&input.analysis.sourceIndex.overview.trim()?{overview:input.analysis.sourceIndex.overview.slice(0,24000)}:{}),
@@ -188,6 +194,7 @@ function validateProject(input) {
           duration:Number(s.duration)||0,
           fingerprint:String(s.fingerprint||'').slice(0,128),
           mode:String(s.mode||'chapters').slice(0,40),
+          indexMode:s.indexMode==='normal'?'normal':'fine',
           ...(typeof s.overview==='string'&&s.overview.trim()?{overview:s.overview.slice(0,24000)}:{}),
           chapters:(Array.isArray(s.chapters)?s.chapters:[]).slice(0,120).filter(c=>c&&typeof c.summary==='string').map(c=>({
             start:Math.max(0,Number(c.start)||0),
@@ -211,6 +218,13 @@ function validateProject(input) {
   }
   if(typeof input.backgroundNotes==='string'&&input.backgroundNotes.trim()){
     p.backgroundNotes=input.backgroundNotes.trim().slice(0,12000);
+  }
+  if(input.narrationOriginalSoundRatio==='auto'||(Number.isInteger(input.narrationOriginalSoundRatio)&&input.narrationOriginalSoundRatio>=0&&input.narrationOriginalSoundRatio<=90&&input.narrationOriginalSoundRatio%10===0)){
+    p.narrationOriginalSoundRatio=input.narrationOriginalSoundRatio;
+  }
+  if(input.narrationAnalysis&&typeof input.narrationAnalysis.text==='string'&&input.narrationAnalysis.text.trim()&&/^[a-f0-9]{64}$/.test(String(input.narrationAnalysis.key||''))){
+    const a=input.narrationAnalysis;
+    p.narrationAnalysis={text:a.text.slice(0,100000),key:String(a.key),title:String(a.title||'').slice(0,300),backgroundNotes:String(a.backgroundNotes||'').slice(0,12000),subtitleCount:Math.max(0,Number(a.subtitleCount)||0),createdAt:Number(a.createdAt)||Date.now()};
   }
   if(Array.isArray(input.agentMessages)){
     p.agentMessages=input.agentMessages.slice(-80)
@@ -244,13 +258,18 @@ function validateProject(input) {
           const cSrc=clipSource(p,c);
           return Number.isFinite(c.start)&&Number.isFinite(c.end)&&c.start>=0&&c.end>c.start&&cSrc&&c.end<=cSrc.duration+.01;
         })
-          .map(c=>({start:c.start,end:c.end,text:String(c.text||'').slice(0,4000),score:Math.max(0,Math.min(1,Number(c.score)||0)),method:['visual-index','semantic','fallback'].includes(c.method)?c.method:'dialogue',...(c.sourcePath&&p.sources.some(s=>samePath(s.path,c.sourcePath))?{sourcePath:clipSource(p,c).path,sourceName:clipSource(p,c).name}:{})})),
+          .map(c=>({start:c.start,end:c.end,text:String(c.text||'').slice(0,4000),score:Math.max(0,Math.min(1,Number(c.score)||0)),method:['visual-index','semantic','fallback'].includes(c.method)?c.method:'dialogue',
+            ...(['hybrid-v1','hybrid-v2'].includes(c.scoreBasis)?{scoreBasis:c.scoreBasis}:{}),
+            ...(['verified','pending','manual'].includes(c.reviewStatus)?{reviewStatus:c.reviewStatus}:{}),
+            ...(c.signals?{signals:{clipCosine:Number.isFinite(c.signals.clipCosine)?Math.max(-1,Math.min(1,c.signals.clipCosine)):null,description:Math.max(0,Math.min(1,Number(c.signals.description)||0)),dialogue:Math.max(0,Math.min(1,Number(c.signals.dialogue)||0)),...(['general','action','dialogue','setting','reaction'].includes(c.signals.intent)?{intent:c.signals.intent}:{}),...(Number.isFinite(c.signals.coverage)?{coverage:Math.max(0,Math.min(1,c.signals.coverage))}:{})}}:{}),
+            ...(c.sourcePath&&p.sources.some(s=>samePath(s.path,c.sourcePath))?{sourcePath:clipSource(p,c).path,sourceName:clipSource(p,c).name}:{})})),
         selected:Number.isInteger(r.selected)&&r.selected>=0&&r.selected<4?r.selected:0,confirmed:r.confirmed===true,
+        needsReview:r.needsReview===true,
         ...(Number.isInteger(r.sentenceId)?{sentenceId:r.sentenceId}:{}),
         ...(['direct','related','missing'].includes(r.evidence)?{evidence:r.evidence}:{}),
         ...(Number.isFinite(r.exactCoverage)?{exactCoverage:Math.max(0,Math.min(1,Number(r.exactCoverage)))}:{}),
         ...(Array.isArray(r.auditFlags)&&r.auditFlags.length?{auditFlags:r.auditFlags.slice(0,6).map(v=>String(v).slice(0,60))}:{}),
-        ...(Array.isArray(r.segments)&&r.segments.length?{segments:r.segments.slice(0,2).filter(sg=>Number.isFinite(sg?.start)&&Number.isFinite(sg?.end)&&sg.end>sg.start).map(sg=>({start:sg.start,end:sg.end,...(Number.isInteger(sg.durationFrames)&&sg.durationFrames>0?{durationFrames:sg.durationFrames}:{}),...(Number.isFinite(sg.speed)&&sg.speed>=0.5&&sg.speed<=2?{speed:Number(sg.speed.toFixed(4))}:{}),...(typeof sg.sourcePath==='string'?{sourcePath:sg.sourcePath}:{})}))}:{}),
+        ...(Array.isArray(r.segments)&&r.segments.length?{segments:r.segments.slice(0,4).filter(sg=>Number.isFinite(sg?.start)&&Number.isFinite(sg?.end)&&sg.end>sg.start).map(sg=>({start:sg.start,end:sg.end,...(Number.isInteger(sg.durationFrames)&&sg.durationFrames>0?{durationFrames:sg.durationFrames}:{}),...(Number.isFinite(sg.speed)&&sg.speed>=0.5&&sg.speed<=2?{speed:Number(sg.speed.toFixed(4))}:{}),...(typeof sg.sourcePath==='string'&&p.sources.some(s=>samePath(s.path,sg.sourcePath))?{sourcePath:clipSource(p,sg).path}:{})}))}:{}),
         weak:r.weak===true,review:r.review?{index:Number(r.review.index),reason:String(r.review.reason||'').slice(0,1000)}:null}));
   }
   return p;
@@ -286,7 +305,7 @@ async function loadProject(file){
   return validateProject(JSON.parse(await fs.readFile(file,'utf8')));
 }
 async function exportVideo(raw,output,{signal,onProgress=()=>{}}={}) {
-  const project=validateProject(raw);
+  const project=require('./continuous-export.cjs').mergeForVideo(validateProject(raw));
   if(!project.source||!project.clips.length) throw new Error('请先添加至少一个画面片段。');
   if(['voice','story'].includes(project.settings.audio)&&!project.voice) throw new Error('请先导入配音，或选择原片声音。');
   const plan=(await import('../shared/audio-plan.mjs')).audioPlan(project);

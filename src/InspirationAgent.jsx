@@ -2,6 +2,8 @@ import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {AlertCircle,Check,CheckCircle2,ChevronDown,ChevronUp,Copy,Database,Download,FileText,Film,FolderOpen,MessageSquare,Mic,Plus,RefreshCw,Save,Send,Settings2,Sparkles,Trash2,Wand2,X,Zap} from 'lucide-react';
 import {extractWordCountFromPrompt,parseScriptSummary} from './script-format.mjs';
 import InfoTip from './InfoTip.jsx';
+import ApiUsagePanel,{IndexModeSelect,EditModeSelect,readIndexMode,readEditMode,savePreference} from './ApiUsagePanel.jsx';
+import {clipTimelineFrames} from '../shared/audio-plan.mjs';
 
 const WORD_COUNT_OPTIONS=[
   ['auto','不限字数（由提示词控制）'],
@@ -10,6 +12,9 @@ const WORD_COUNT_OPTIONS=[
   ['1800-2500','深度长篇 · 1800–2500 字（约 7–10 分钟）'],
   ['custom','自定义字数…'],
 ];
+const FILM_GENRES=['剧情/情感','悬疑/犯罪','动作/冒险','喜剧/轻松','科幻/奇幻','历史/战争','恐怖/惊悚','自定义类型'];
+const ORIGINAL_SOUND_OPTIONS=[['auto','智能占比（默认）'],...Array.from({length:10},(_,i)=>[String(i*10),i===0?'0% · 纯解说':`${i*10}%`])];
+const originalSoundRatioOf=project=>{const value=String(project?.narrationOriginalSoundRatio??'auto');return ORIGINAL_SOUND_OPTIONS.some(([key])=>key===value)?value:'auto';};
 
 const scriptKeyOf=text=>{const s=String(text||'').trim();return `${s.length}:${s.slice(0,40)}:${s.slice(-40)}`;};
 
@@ -18,6 +23,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
   const [promptState,setPromptState]=useState({selectedId:'',wordCount:'1800-2500',customWordCount:1800,presets:[]});
   const [promptName,setPromptName]=useState('');
   const [promptContent,setPromptContent]=useState('');
+  const [useCustomRequirements,setUseCustomRequirements]=useState(false);
   const [agentMode,setAgentMode]=useState(()=>{try{return localStorage.getItem('yingxu.agentMode')==='chat'?'chat':'auto';}catch{return 'auto';}});
   const switchAgentMode=next=>{
     setAgentMode(next);
@@ -32,9 +38,23 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
   const [backgroundNotes,setBackgroundNotes]=useState(project?.backgroundNotes||'');
   const [showBgBox,setShowBgBox]=useState(Boolean(project?.backgroundNotes));
   const [showOverview,setShowOverview]=useState(false);
+  const [filmTitle,setFilmTitle]=useState(project?.narrationAnalysis?.title||'');
+  const [filmGenre,setFilmGenre]=useState('剧情/情感');
+  const [narrationLanguage,setNarrationLanguage]=useState('简体中文（中国）');
+  const [originalSoundRatio,setOriginalSoundRatio]=useState(()=>originalSoundRatioOf(project));
+  const [customGenre,setCustomGenre]=useState('');
+  const [openingRule,setOpeningRule]=useState('');
+  const [plotText,setPlotText]=useState(project?.narrationAnalysis?.text||'');
+  const [plotKey,setPlotKey]=useState(project?.narrationAnalysis?.key||'');
+  const [showPlot,setShowPlot]=useState(Boolean(project?.narrationAnalysis?.text));
   const [recognizeFirst,setRecognizeFirst]=useState(true);
+  const [indexMode,setIndexMode]=useState(readIndexMode);
+  const [editMode,setEditMode]=useState(readEditMode);
+  const chooseIndexMode=next=>{setIndexMode(next);savePreference('indexMode',next);};
+  const chooseEditMode=next=>{setEditMode(next);savePreference('editMode',next);};
   const [ttsState,setTtsState]=useState({selectedPresetId:'',presets:[],speed:1,volume:1,inferMode:'快速推理',health:{running:false}});
   const [useExistingVoice,setUseExistingVoice]=useState(false);
+  const [rangeEditor,setRangeEditor]=useState(null);
   const chatEndRef=useRef(null);
   const lastResetSeqRef=useRef(resetSeq);
   const activeProjectIdRef=useRef(project?.id||'');
@@ -42,16 +62,28 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
 
   const disabled=Boolean(job?.running);
   const sources=Array.isArray(project?.sources)&&project.sources.length?project.sources:(project?.source?[project.source]:[]);
+  const sourceSignature=sources.map(s=>s.path).join('\n');
+  const sourceSignatureRef=useRef({id:project?.id,signature:sourceSignature});
   const totalSourceDuration=sources.reduce((n,s)=>n+(Number(s.duration)||0),0);
   const formatDur=sec=>{const s=Math.max(0,Math.round(sec||0)),h=Math.floor(s/3600),m=Math.floor(s/60)%60,r=s%60;return h?`${h}小时${m}分${r}秒`:`${Math.floor(s/60)}分${r}秒`;};
+  const editRange=src=>setRangeEditor({path:src.path,start:String(src.storyRange?.start??0),end:String(src.storyRange?.end??Math.floor(src.duration*100)/100)});
+  const saveRange=()=>{const src=sources.find(s=>s.path===rangeEditor?.path);const a=Number(rangeEditor?.start),b=Number(rangeEditor?.end);if(!src||!rangeEditor.start.trim()||!rangeEditor.end.trim()||!Number.isFinite(a)||!Number.isFinite(b)||a<0||b<=a||b>src.duration)return notify('请输入有效剧情入点和出点（秒）','error');const next=sources.map(s=>s.path===src.path?{...s,storyRange:{start:a,end:b,method:'manual'}}:s);onProjectChange({...project,sources:next,source:next[0],narrationAnalysis:undefined});setPlotKey('');setPlotText('');setRangeEditor(null);notify('剧情范围已保存；后续匹配仅使用该区间');};
+  const detectRanges=async()=>{try{const res=await runTool('本地识别片头片尾',()=>api('detectStoryRanges',project),project.id);if(res?.project){onProjectChange(res.project);if(res.detected){setPlotKey('');setPlotText('');}notify(res.pending?.length?'已完成自动检查；未确认的片源请点击「剧情范围」校准': '剧情范围已确认，匹配将排除片头片尾');}}catch{}};
   const stats=useMemo(()=>parseScriptSummary(scriptText),[scriptText]);
   const voiceMatchesCurrentScript=Boolean(project?.voice?.scriptKey&&project.voice.scriptKey===scriptKeyOf(scriptText));
+  const actualOriginalRatio=useMemo(()=>{
+    const clips=project?.clips||[],mode=project?.settings?.audio;
+    if(!voiceMatchesCurrentScript||!project?.dialogueReport||!clips.some(c=>c.matchId)||!['story','voice'].includes(mode))return null;
+    const all=clips.reduce((n,c)=>n+clipTimelineFrames(c),0);
+    const original=mode==='story'?clips.filter(c=>c.audioRole==='original').reduce((n,c)=>n+clipTimelineFrames(c),0):0;
+    return all?original/all*100:null;
+  },[project?.clips,project?.dialogueReport,project?.settings?.audio,voiceMatchesCurrentScript]);
   const chaptersCount=project?.analysis?.sourceIndex?.chapters?.length||0;
   const dialogueCount=project?.analysis?.source?.segments?.length||0;
   const indexedSources=project?.analysis?.sourceIndex?.sources;
   const isSrcIndexed=src=>{
-    if(Array.isArray(indexedSources))return indexedSources.some(item=>item.path===src.path&&item.chapters?.length>0);
-    return sources.length===1&&chaptersCount>0;
+    if(Array.isArray(indexedSources))return indexedSources.some(item=>item.path===src.path&&item.chapters?.length>0&&(item.indexMode||'fine')===indexMode);
+    return sources.length===1&&chaptersCount>0&&(project?.analysis?.sourceIndex?.indexMode||'fine')===indexMode;
   };
   const indexedCount=sources.filter(isSrcIndexed).length;
   const allSourcesIndexed=sources.length>0&&indexedCount>=sources.length&&chaptersCount>0;
@@ -97,6 +129,20 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
   useEffect(()=>{const next=project?.script?.text||'';setScriptText(next);onDraftChange?.(next);setUseExistingVoice(false);},[project?.id,project?.script?.text]);
   useEffect(()=>{const nextBg=project?.backgroundNotes||'';setBackgroundNotes(nextBg);if(nextBg)setShowBgBox(true);setShowOverview(false);},[project?.id,project?.backgroundNotes]);
   useEffect(()=>{setMessages(Array.isArray(project?.agentMessages)?project.agentMessages:[]);},[project?.id,project?.agentMessages]);
+  useEffect(()=>{
+    const previous=sourceSignatureRef.current;
+    const isNew=previous.id!==project?.id;
+    const changed=previous.signature!==sourceSignature;
+    sourceSignatureRef.current={id:project?.id,signature:sourceSignature};
+    if(isNew||changed){
+      const saved=isNew?project?.narrationAnalysis:null;
+      setFilmTitle(saved?.title||'');setPlotText(saved?.text||'');setPlotKey(saved?.key||'');setShowPlot(Boolean(saved?.text));
+      if(isNew){setFilmGenre('剧情/情感');setNarrationLanguage('简体中文（中国）');setOriginalSoundRatio(originalSoundRatioOf(project));setCustomGenre('');setOpeningRule('');setUseCustomRequirements(false);}
+    }
+  },[project?.id,sourceSignature]);
+  useEffect(()=>{
+    if(project?.narrationAnalysis?.key&&project.narrationAnalysis.text){setPlotText(project.narrationAnalysis.text);setPlotKey(project.narrationAnalysis.key);setShowPlot(true);}
+  },[project?.id,project?.narrationAnalysis?.createdAt]);
   useEffect(()=>{chatEndRef.current?.scrollIntoView({behavior:'smooth'});},[messages.length]);
   useEffect(()=>{
     if(resetSeq===lastResetSeqRef.current)return;
@@ -105,11 +151,13 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
     setBackgroundNotes('');
     setShowBgBox(false);
     setShowOverview(false);
+    setFilmTitle('');setFilmGenre('剧情/情感');setNarrationLanguage('简体中文（中国）');setOriginalSoundRatio('auto');setCustomGenre('');setOpeningRule('');setPlotText('');setPlotKey('');setShowPlot(false);
     setMessages([]);
     setChatInput('');
     onDraftChange?.('');
     setPromptName('');
     setPromptContent('');
+    setUseCustomRequirements(false);
     setUseExistingVoice(false);
     setPromptState(s=>({...s,selectedId:''}));
     if(native)api('selectPromptPreset','').catch(()=>{});
@@ -156,7 +204,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
   };
 
   const resolvedWordCount=promptState.wordCount==='auto'?'':(promptState.wordCount==='custom'?String(promptState.customWordCount||1800):promptState.wordCount);
-  const promptWordSpec=useMemo(()=>extractWordCountFromPrompt(promptContent),[promptContent]);
+  const promptWordSpec=useMemo(()=>useCustomRequirements?extractWordCountFromPrompt(promptContent):null,[promptContent,useCustomRequirements]);
 
   const buildIndex=async(force=false)=>{
     if(!sources.length)return notify('请先上传或导入原片','error');
@@ -165,6 +213,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
       const res=await runTool(sources.length>1?`正在为 ${sources.length} 个原片建立对话索引`:'正在为原片建立对话索引',()=>api('indexAgentSource',project,{
         recognizeFirst,
         force,
+        indexMode,
         backgroundNotes,
       }));
       if(res?.project){
@@ -176,22 +225,44 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
     }catch{}
   };
 
-  const generateScript=async()=>{
+  const validateWriter=()=>{
     if(!sources.length)return notify('请先上传或导入原片','error');
-    if(!promptContent.trim())return notify('请先选择或填写写作规范提示词模板','error');
-    if(!modelConfig.baseUrl||!modelConfig.model)return notify('请先配置模型服务地址和模型名称','error');
-    const chosenModel=activeChatOption?.name||'';
+    const chosen=activeChatOption?.name||'';
+    const base=chosen===modelConfig.chat?.model&&modelConfig.chat?.baseUrl?modelConfig.chat.baseUrl:modelConfig.baseUrl;
+    if(!base||!chosen)return notify('请先配置文本模型服务地址和模型名称','error');
+    return chosen;
+  };
+  const analyzePlot=async()=>{
+    const chosenModel=validateWriter();if(!chosenModel)return;
+    const launchedId=project.id;
     try{
-      const res=await runTool('AI 正在观看原片创作文案',()=>api('generateAgentScript',project,{
-        prompt:promptContent,
+      const res=await runTool('正在分析原片剧情',()=>api('analyzeAgentPlot',project,{title:filmTitle,modelName:chosenModel,backgroundNotes}),launchedId);
+      if(res?.project){onProjectChange(res.project);if(activeProjectIdRef.current===launchedId){setPlotText(res.plot);setPlotKey(res.plotKey);setShowPlot(true);}notify(`剧情分析完成（${res.subtitleCount}句对白），可审核后生成文案`);}
+    }catch{}
+  };
+  const generateScript=async()=>{
+    const chosenModel=validateWriter();if(!chosenModel)return;
+    if(filmGenre==='自定义类型'&&!customGenre.trim())return notify('请填写自定义影视类型','error');
+    const launchedId=project.id;
+    try{
+      const res=await runTool('AI 正在分析字幕并创作文案',()=>api('generateAgentScript',project,{
+        prompt:useCustomRequirements?promptContent:'',
         wordCount:resolvedWordCount,
-        recognizeFirst,
+        title:filmTitle,
+        genre:filmGenre,
+        language:narrationLanguage,
+        originalSoundRatio,
+        customGenre,
+        openingRule,
+        plotAnalysis:plotText,
+        plotKey,
         modelName:chosenModel,
         backgroundNotes,
-      }));
+      }),launchedId);
       if(res?.project){
         onProjectChange(res.project);
-        notify(`文案创作完成（${res.mode==='google-video'?'Google 原生整片理解':'视觉抽帧+剧情分析'}），已填入右侧文案区`);
+        if(activeProjectIdRef.current===launchedId){setPlotText(res.plot);setPlotKey(res.plotKey);setShowPlot(true);}
+        notify('文案创作完成，已填入右侧文案区，请审核后配音剪辑');
       }
     }catch{}
   };
@@ -305,11 +376,12 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
           volume:ttsState.volume,
           inferMode:ttsState.inferMode,
         },
-        matchOptions:{useModel:Boolean(modelConfig.baseUrl&&modelConfig.model)},
+        matchOptions:{useModel:Boolean(modelConfig.baseUrl&&modelConfig.model),indexMode,editMode},
       }));
       if(result?.project){
         onCompleteMatch(result.project);
-        notify(`一键匹配完成！已生成 ${result.project.clips.length} 个镜头并同步到「剪辑」主页。${result.originalDialogue?.inserted?`已自动插入 ${result.originalDialogue.inserted} 段原画对白。`:''}`);
+        const quality=result.project.qualityReport;
+        notify(`一键匹配完成！已生成 ${result.project.clips.length} 个原速片段并同步到「剪辑」主页。${result.workflow?.subtitleBatches!==undefined?`字幕匹配 ${result.workflow.subtitleBatches} 批新请求、${result.workflow.cachedGroups} 批缓存、${result.workflow.visualReviews} 次看图复核。`:''}${result.storyGuard?`已排除片头片尾，修正 ${result.storyGuard.fixed} 段，移除 ${result.storyGuard.dropped} 个无效候选。`:''}${result.flashGuard?`本地防闪帧修复 ${result.flashGuard.fixed} 处${result.flashGuard.unchecked||result.flashGuard.blocked?`，${result.flashGuard.unchecked+result.flashGuard.blocked} 处未完成安全修复` :''}。`:''}${quality?`编排非连续切换 ${quality.jumpCutsBefore} → ${quality.jumpCutsAfter} 次，自动重检通过 ${quality.recovered} 段。`:''}${result.weakCount?`其中 ${result.weakCount} 段解说画面待核验。`:''}${result.originalDialogue?.inserted?`已自动插入 ${result.originalDialogue.inserted} 段原画对白。`:''}${result.originalDialogue?.skipped?`另有 ${result.originalDialogue.skipped} 段原画尚未找到，请检查。`:''}`);
       }
     }catch{}
   };
@@ -324,6 +396,8 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
   };
 
   const renderSpecFields=()=><>
+    <label className="studio-checkbox compact-check narrato-custom-check"><input type="checkbox" checked={useCustomRequirements} onChange={e=>setUseCustomRequirements(e.target.checked)} disabled={disabled}/><span>附加账号写作要求</span></label>
+    {useCustomRequirements&&<>
     <div className="prompt-toolbar">
       <select aria-label="已保存的提示词模板" value={promptState.selectedId} onChange={e=>selectPrompt(e.target.value)} disabled={disabled}>
         <option value="">{promptState.presets.length?'选择我保存的提示词…':'暂无已保存提示词'}</option>
@@ -337,12 +411,13 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
 
     <label className="studio-textarea-label auto-spec-editor">
       <textarea value={promptContent} onChange={e=>setPromptContent(e.target.value)}
-        placeholder="填写账号写作规范，或从上方选择已保存模板…" disabled={disabled}/>
+        placeholder="可选：填写账号风格、原声开场、信息增量等额外创作要求；留空则使用内置影视解说提示词。" disabled={disabled}/>
     </label>
+    </>}
 
     <div className="word-count-row">
       <label>
-        <span className="heading-with-tip">兜底旁白字数<InfoTip place="top" text={promptWordSpec?`已检测到提示词内字数要求（${promptWordSpec.label} 字），将优先按提示词或对话本轮指令执行；此选项仅作兜底。`:'仅在提示词正文和本轮对话均未写明字数时生效。'}/></span>
+        <span className="heading-with-tip">目标旁白字数<InfoTip place="top" text={promptWordSpec?`已检测到附加要求中的字数（${promptWordSpec.label} 字），将优先执行该要求。`:'内置影视解说提示词会根据此选项控制正文篇幅。'}/></span>
         <select value={promptState.wordCount||'1800-2500'} onChange={e=>updateWordPreferences({wordCount:e.target.value})} disabled={disabled}>
           {WORD_COUNT_OPTIONS.map(([val,label])=><option key={val} value={val}>{label}</option>)}
         </select>
@@ -374,7 +449,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
         </button>):<div className="chat-model-empty">尚未配置可用模型</div>}
       </div>
     </>}
-    <button type="button" className="chat-model-pill" disabled={disabled} onClick={()=>setModelMenuOpen(v=>!v)} title="切换成稿模型（看片分析使用主模型）">
+    <button type="button" className="chat-model-pill" disabled={disabled} onClick={()=>setModelMenuOpen(v=>!v)} title="选择剧情分析与文案创作的文本模型">
       <span className={`model-badge-icon is-${activeChatOption?.tone||'teal'}`}>{activeChatOption?.isMain?<Zap size={12}/>:<Sparkles size={12}/>}</span>
       <span className="chat-model-pill-name">{activeChatOption?activeChatOption.name:'选择模型'}</span>
       {modelMenuOpen?<ChevronDown size={13}/>:<ChevronUp size={13}/>}
@@ -393,6 +468,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
       </div>
     </div>
 
+    <ApiUsagePanel api={api} native={native} projectId={project?.id||''} active={active} running={disabled} modelRefreshKey={modelRefreshKey} notify={notify}/>
     {job?.error&&!job?.running&&<div className="studio-error-banner" role="alert">
       <AlertCircle size={16}/>
       <div><strong>上次任务失败：</strong><span>{job.label}</span>{voiceMatchesCurrentScript&&<small> · 本轮生成的克隆配音和已匹配进度已保留，可直接点「一键匹配画面」断点续跑。</small>}</div>
@@ -423,13 +499,15 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
               <button className="button secondary compact-btn" onClick={()=>onImportSource()} disabled={!native||disabled} title="支持多选或分批添加多个原片视频"><FolderOpen size={14}/>{sources.length?'添加视频':'上传原片'}</button>
               {onImportSourceFolder&&<button className="button secondary compact-btn" onClick={()=>onImportSourceFolder()} disabled={!native||disabled} title="直接选择一个存放整季多集原片的文件夹（支持最多 100 集）"><FolderOpen size={14}/>导入文件夹</button>}
               {agentMode==='chat'&&<>
+                <IndexModeSelect value={indexMode} onChange={chooseIndexMode} disabled={disabled}/>
                 <label className="studio-checkbox compact-check" title="提取原片真实人声对白时间轴">
                   <input type="checkbox" checked={recognizeFirst} onChange={e=>setRecognizeFirst(e.target.checked)} disabled={disabled}/>
                   <span>含对白索引</span>
                 </label>
-                <button className={`button compact-btn ${allSourcesIndexed?'secondary':'primary'}`} onClick={()=>buildIndex(allSourcesIndexed)} disabled={!native||disabled||!sources.length}>
-                  {allSourcesIndexed?<><RefreshCw size={13}/>重新索引</>:indexedCount>0?<><RefreshCw size={13}/>补充索引</>:<><Sparkles size={13}/>建立原片索引</>}
+                <button className={`button compact-btn ${allSourcesIndexed?'secondary':'primary'}`} onClick={()=>buildIndex(false)} disabled={!native||disabled||!sources.length}>
+                  {allSourcesIndexed?<><RefreshCw size={13}/>复用索引</>:indexedCount>0?<><RefreshCw size={13}/>补充索引</>:<><Sparkles size={13}/>建立原片索引</>}
                 </button>
+                {allSourcesIndexed&&<button className="text-button" onClick={()=>buildIndex(true)} disabled={!native||disabled} title="强制重新分析，可能产生 API 费用">重新分析</button>}
               </>}
             </div>
           </div>
@@ -438,6 +516,7 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
               <span className="chip-index">{idx+1}</span>
               <span className="chip-name" title={src.path}>{src.name}</span>
               <small>{formatDur(src.duration)}</small>
+              <button type="button" className="text-button" title={src.storyRange?`剧情区间 ${formatDur(src.storyRange.start)}–${formatDur(src.storyRange.end)}`:'手动确认有效剧情范围'} disabled={disabled} onClick={()=>editRange(src)}>{src.storyRange?(src.storyRange.method==='repeat-audio'&&(!src.storyRange.head||!src.storyRange.tail)?'范围待确认':'剧情范围 ✓'):'剧情范围'}</button>
               {agentMode==='chat'&&isSrcIndexed(src)&&<i className="chip-done" title="已建立剧情索引"/>}
               {sources.length>1&&<div className="chip-move">
                 <button type="button" title="上移顺序" aria-label={`上移 ${src.name}`} disabled={!native||disabled||idx===0} onClick={()=>onReorderSource?.(idx,idx-1)}><ChevronUp size={12}/></button>
@@ -446,6 +525,8 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
               <button type="button" className="chip-remove" title="移除此视频" aria-label={`移除 ${src.name}`} disabled={!native||disabled} onClick={()=>onRemoveSource?.(src.path)}><X size={12}/></button>
             </div>)}
           </div>}
+          {sources.length>0&&<div className="editing-mode-row" style={{flexWrap:'wrap',gap:8}}><button type="button" className="button secondary compact-btn" onClick={detectRanges} disabled={!native||disabled}><RefreshCw size={13}/>自动识别片头片尾</button><small>{sources.every(s=>s.storyRange&&(s.storyRange.method!=='repeat-audio'||(s.storyRange.head&&s.storyRange.tail)))?'已确认有效剧情范围':'优先自动识别重复片头片尾，未确认可手动设置'}</small></div>}
+          {rangeEditor&&sources.some(s=>s.path===rangeEditor.path)&&<div className="agent-bg-notes" style={{padding:10}}><strong>有效剧情范围（秒）</strong><div style={{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap',marginTop:6}}><label>入点 <input type="number" min="0" step="0.1" style={{width:90}} disabled={disabled} value={rangeEditor.start} onChange={e=>setRangeEditor(r=>({...r,start:e.target.value}))}/></label><label>出点 <input type="number" min="0" step="0.1" style={{width:90}} disabled={disabled} value={rangeEditor.end} onChange={e=>setRangeEditor(r=>({...r,end:e.target.value}))}/></label><button type="button" className="button primary compact-btn" disabled={disabled} onClick={saveRange}>保存</button><button type="button" className="text-button" onClick={()=>setRangeEditor(null)}>取消</button></div><small>原片文件不会裁切；只限制写稿、自动匹配和候选镜头的范围。</small></div>}
           {showBgBox&&<div className="agent-bg-notes">
             <textarea rows={2} value={backgroundNotes} disabled={disabled}
               placeholder="可选：补充人物名单、身份关系或关键场景提示（例如：周恩来在监狱审讯犯人，非医院场景），建立索引和写稿会自动参考此信息。"
@@ -470,18 +551,26 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
           </div>
           <span className="agent-mode-meta">
             {agentMode==='auto'
-              ?<>一键按规范看片写稿，直接填入右侧<InfoTip place="bottom" text="适合一次性直接出稿：选好写作规范后点右下角「看片自动创作文案」，会自动识片、写稿并直接填入右侧固定格式文案区。"/></>
+              ?<>字幕理解 → 剧情审核 → 解说正文<InfoTip place="bottom" text="采用 NarratoAI 的内置影视解说模板：先提取真实对白，分析人物关系及剧情，再生成独立的解说正文。此阶段不匹配画面。"/></>
               :<>纯对话创作，完全以你输入的提示词为准<InfoTip place="bottom" text="无前置提示词限制：仅随附当前原片的画面与对白索引作为参考资料，所有任务要求、风格与输出格式完全由你在对话框的输入决定。"/></>}
           </span>
         </div>
 
         {agentMode==='auto'?<div className="agent-auto-panel">
+          <div className="narrato-settings">
+            <label><span>作品名称</span><input value={filmTitle} onChange={e=>setFilmTitle(e.target.value)} placeholder={sources[0]?.name?.replace(/\.[^.]+$/,'')||'例如：白鹿原'} disabled={disabled}/></label>
+            <label><span>影视类型</span><select value={filmGenre} onChange={e=>setFilmGenre(e.target.value)} disabled={disabled}>{FILM_GENRES.map(g=><option key={g}>{g}</option>)}</select></label>
+            <label><span>解说语言</span><select value={narrationLanguage} onChange={e=>setNarrationLanguage(e.target.value)} disabled={disabled}>{['简体中文（中国）','繁體中文','English','日本語','한국어'].map(l=><option key={l}>{l}</option>)}</select></label>
+            {filmGenre==='自定义类型'&&<label className="narrato-wide"><span>自定义类型</span><input value={customGenre} onChange={e=>setCustomGenre(e.target.value)} disabled={disabled} placeholder="输入类型和叙事方向"/></label>}
+            <label className="narrato-hook"><span>开头钩子（可选）</span><input value={openingRule} onChange={e=>setOpeningRule(e.target.value)} disabled={disabled} placeholder="留空使用：人物困境＋反常信息＋悬念问题"/></label>
+            <label><span className="heading-with-tip">原片占比<InfoTip place="top" text="智能占比保留当前 AI 自主规划逻辑。手动占比是生成文案时的原声音频时长目标，不是原片画面比例；实际成片时长取决于配音和真实对白匹配。0% 表示纯解说。"/></span><select aria-label="原片占比" value={originalSoundRatio} onChange={e=>setOriginalSoundRatio(e.target.value)} disabled={disabled}>{ORIGINAL_SOUND_OPTIONS.map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label>
+          </div>
+          <div className="narrato-stage-head"><strong>剧情理解</strong><span>{plotKey?'已分析 · 可修改':'通过原片对白自动分析'}</span><button type="button" className="button secondary compact-btn" onClick={analyzePlot} disabled={!native||disabled||!sources.length}><FileText size={14}/>{plotKey?'重新分析剧情':'分析剧情'}</button></div>
+          {plotKey&&<div className="narrato-plot-box"><button className="text-button" type="button" onClick={()=>setShowPlot(v=>!v)}>{showPlot?<ChevronUp size={13}/>:<ChevronDown size={13}/>} {showPlot?'收起剧情理解':'查看 / 修改剧情理解'}</button>{showPlot&&<textarea aria-label="可编辑的剧情理解" value={plotText} onChange={e=>setPlotText(e.target.value)} disabled={disabled} rows={8}/>}</div>}
+          <div className="narrato-stage-head"><strong>解说创作</strong><span>内置模板 · 可附加账号创作要求</span></div>
           {renderSpecFields()}
           <div className="auto-writer-footer">
-            <label className="studio-checkbox compact-check" title="提取原片真实人声对白时间轴，便于精确还原“原画：”台词">
-              <input type="checkbox" checked={recognizeFirst} onChange={e=>setRecognizeFirst(e.target.checked)} disabled={disabled}/>
-              <span>含对白索引</span>
-            </label>
+            <small className="narrato-footnote">{plotText.trim()?'按审核后的剧情出稿':'自动分析剧情后出稿'} · 不进行画面匹配</small>
             <div className="auto-writer-actions">
               {renderModelPicker()}
               <button
@@ -489,9 +578,9 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
                 className="button primary oneclick-cta"
                 onClick={generateScript}
                 disabled={!native||disabled||!sources.length}
-                title="直接按原片和当前写作规范自动生成完整文案并填入右侧文案区"
+                title="根据原片字幕、剧情理解和内置提示词生成解说正文"
               >
-                <Sparkles size={15}/>看片自动创作文案
+                <Sparkles size={15}/>{plotText.trim()?'生成解说文案':'一键分析并生成文案'}
               </button>
             </div>
           </div>
@@ -558,11 +647,18 @@ export default function InspirationAgent({api,native,project,active=true,resetSe
         </div>
 
         <label className="studio-textarea-label script-editor-label">
-          <textarea value={scriptText} onChange={e=>{const v=e.target.value;setScriptText(v);onDraftChange?.(v);}}
+          <textarea value={scriptText} onChange={e=>{const v=e.target.value;setScriptText(v);setUseExistingVoice(false);onDraftChange?.(v);}}
             placeholder={`在左侧对话创作后点击「采用到右侧文案区」，或直接粘贴固定格式文案：\n\n原画：\n\n角色：“原片真实台词。”\n\n解说旁白段落紧接在后……`} disabled={disabled}/>
         </label>
+        <div className="script-word-count" aria-live="polite" title="不计空白、原画标记和原画人物名，含正文标点。原声字数不是实际时长占比。">
+          <span>总字数 <strong>{stats.totalChars.toLocaleString('zh-CN')}</strong></span>
+          <span>旁白 <strong>{stats.narrationChars.toLocaleString('zh-CN')}</strong></span>
+          <span>原声 <strong>{stats.originalChars.toLocaleString('zh-CN')}</strong></span>
+          {actualOriginalRatio!==null&&<span className="script-actual-ratio">成片原声 <strong>{actualOriginalRatio.toFixed(1)}%</strong></span>}
+        </div>
 
         <div className="oneclick-box">
+          <div className="editing-mode-row"><EditModeSelect value={editMode} onChange={chooseEditMode} disabled={disabled}/><small>{editMode==='fast'?'字幕批量定位 · 不调用视觉模型':editMode==='balanced'?'字幕优先 · 最多6次疑难看图复核':'完整视觉分析 · 耗时和API消耗较高'}</small></div>
           <div className="oneclick-voice-row">
             <label>
               <span>克隆配音音色</span>

@@ -1,16 +1,17 @@
 import React,{useRef,useState,useEffect} from 'react';
 import {audioPlan,clipTimelineFrames,clipTimelineDuration} from '../shared/audio-plan.mjs';
-import {Layers3,Film,Music2,Plus,Minus,Scissors,Trash2,Copy,Undo2,Redo2,ScanLine,ArrowLeft,ArrowRight} from 'lucide-react';
+import {Layers3,Film,Music2,Plus,Minus,Scissors,Trash2,Copy,Undo2,Redo2,ScanLine,ArrowLeft,ArrowRight,CheckCircle2} from 'lucide-react';
 const time=(s=0)=>`${String(Math.floor(s/60)).padStart(2,'0')}:${(s%60).toFixed(1).padStart(4,'0')}`;
 const getSources=project=>Array.isArray(project?.sources)&&project.sources.length?project.sources:(project?.source?[project.source]:[]);
 const clipSource=(project,clip)=>{const list=getSources(project);return (clip?.sourcePath&&list.find(s=>s.path===clip.sourcePath))||list[0]||null;};
-export default function Timeline({project,selected,currentTime,onSelect,onSeek,onEdit,onUndo,onRedo,canUndo,canRedo,onMatch,onReplace,onImport,disabled}){
+export default function Timeline({project,selected,currentTime,onSelect,onSeek,onEdit,onUndo,onRedo,canUndo,canRedo,onMatch,onReplace,onRepairFlash,onImport,disabled}){
   const clips=project?.clips||[],sources=getSources(project),total=clips.reduce((n,c)=>n+clipTimelineDuration(c),0),[zoom,setZoom]=useState(1),[trim,setTrim]=useState(null),[drop,setDrop]=useState(null);
   const displayClips=clips.map(item=>trim?.id===item.id?{...item,[trim.edge]:trim.at,durationFrames:undefined,speed:undefined}:item);
   const displayFrames=displayClips.map(item=>clipTimelineFrames(item));
   const totalFrames=displayFrames.reduce((n,f)=>n+f,0);
   const canvas=useRef(null),dragging=useRef(null),trimRef=useRef(null),suppressClick=useRef(false),scroll=useRef(null);
   const c=clips.find(c=>c.id===selected),index=clips.indexOf(c);
+  const matchingReasons=new Map((project?.matches||[]).map(r=>[r.id,r.review?.reason]));
   const width=Math.max(760,clips.length*85,total*8)*zoom;
   const ticks=Math.max(8,Math.round(width/100));
   const act=(type,extra={})=>onEdit({type,id:selected,...extra});
@@ -30,6 +31,8 @@ export default function Timeline({project,selected,currentTime,onSelect,onSeek,o
   return <section className="timeline-panel interactive-timeline">
     <div className="timeline-heading"><div><Layers3 size={15}/><h2>剪辑时间线</h2><span className="timeline-count">{clips.length} 个镜头 · {time(total)}</span></div><div className="timeline-tools">
       <button className="timeline-match" disabled={disabled||!project?.source||!project?.voice} onClick={onMatch}><ScanLine size={14}/>自动匹配</button>
+      {c?.weak&&<button className="timeline-match" disabled={disabled} onClick={()=>act('confirm')} title="确认选中镜头与旁白一致；不改变入出点，也不调用模型"><CheckCircle2 size={14}/>确认画面</button>}
+      {c?.matchId&&c.audioRole!=='original'&&<button className="timeline-match" disabled={disabled} onClick={()=>onRepairFlash(c.id)} title="检测选中镜头首尾的短残帧，保持旁白时长，不调用模型"><ScanLine size={14}/>修复闪帧</button>}
       {button('撤销 Ctrl+Z',Undo2,onUndo,!canUndo)}{button('重做 Ctrl+Y',Redo2,onRedo,!canRedo)}<i/>
       {button('在播放头处分割 Ctrl+B',Scissors,()=>act('split'),!c)}{button('复制镜头',Copy,()=>act('duplicate'),!c)}
       {button('删除镜头 Delete',Trash2,()=>act('remove'),!c)}{button('更换选中镜头画面',ScanLine,onReplace,!c?.matchId)}
@@ -54,9 +57,9 @@ export default function Timeline({project,selected,currentTime,onSelect,onSeek,o
             onDragEnd={()=>{dragging.current=null;setDrop(null);}}
             onClick={()=>{if(!suppressClick.current)onSelect(item.id);}} onDoubleClick={e=>{const rect=e.currentTarget.getBoundingClientRect();let offset=clips.slice(0,i).reduce((n,c)=>n+clipTimelineDuration(c),0);onSeek(offset+(e.clientX-rect.left)/rect.width*clipTimelineDuration(item));}}
             onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();onSelect(item.id);}}}
-            title={`${item.label}${itemSrcIdx>=0?` · 视频${itemSrcIdx+1}(${itemSrc.name})`:''} · ${time(display.start)} — ${time(display.end)}${display.speed&&display.speed<0.99?` · 慢放 ${Number(display.speed).toFixed(2)}x`:''}${item.weak?' · 自动选取的过渡画面':''}`}>
+            title={`${item.label}${itemSrcIdx>=0?` · 视频${itemSrcIdx+1}(${itemSrc.name})`:''} · ${time(display.start)} — ${time(display.end)}${display.speed&&display.speed<0.99?` · 慢放 ${Number(display.speed).toFixed(2)}x`:''}${item.weak?` · 待核验：${matchingReasons.get(item.matchId)||'匹配依据不足，仍可预览和导出，请确认画面与旁白一致。'}`:''}`}>
             <div className="clip-strip" style={{backgroundImage:`url("${item.posterUrl||itemSrc?.posterUrl||project.source.posterUrl}")`}}/><div className="clip-overlay"/>
-            <span className="clip-number">{itemSrcIdx>=0?`V${itemSrcIdx+1} · `:''}{String(i+1).padStart(2,'0')}{item.audioRole==='original'?' · 原画对白':display.speed&&display.speed<0.99?` · ${Number(display.speed).toFixed(2)}x`:item.weak?' · 过渡':''}</span><strong>{item.label}</strong><span className="clip-length">{time(clipTimelineDuration(display))}</span>
+            <span className="clip-number">{itemSrcIdx>=0?`V${itemSrcIdx+1} · `:''}{String(i+1).padStart(2,'0')}{item.audioRole==='original'?' · 原画对白':display.speed&&display.speed<0.99?` · ${Number(display.speed).toFixed(2)}x`:item.weak?' · 待核验':''}</span><strong>{item.label}</strong><span className="clip-length">{time(clipTimelineDuration(display))}</span>
             <span role="slider" tabIndex={selected===item.id?0:-1} aria-label={`镜头 ${i+1} 入点拖柄`} aria-valuemin={0} aria-valuemax={itemSrc?.duration||project.source.duration} aria-valuenow={display.start} className="clip-handle left" onPointerDown={e=>beginTrim(e,item,'start')} onKeyDown={e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();onEdit({type:'trim',id:item.id,edge:'start',at:item.start+(e.key==='ArrowLeft'?-1:1)/30});}}}/>
             <span role="slider" tabIndex={selected===item.id?0:-1} aria-label={`镜头 ${i+1} 出点拖柄`} aria-valuemin={0} aria-valuemax={itemSrc?.duration||project.source.duration} aria-valuenow={display.end} className="clip-handle right" onPointerDown={e=>beginTrim(e,item,'end')} onKeyDown={e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();onEdit({type:'trim',id:item.id,edge:'end',at:item.end+(e.key==='ArrowLeft'?-1:1)/30});}}}/>
           </div>;

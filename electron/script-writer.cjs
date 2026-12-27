@@ -27,6 +27,7 @@ function isGoogleOfficial(baseUrl){
   try{return new URL(baseUrl).hostname==='generativelanguage.googleapis.com';}
   catch{return false;}
 }
+function compatibleConfig(config){return isGoogleOfficial(config?.baseUrl)?{...config,baseUrl:'https://generativelanguage.googleapis.com/v1beta/openai'}:config;}
 
 function stripFences(text){
   const raw=String(text||'').trim();
@@ -242,7 +243,7 @@ async function generateWithGoogleVideo({source,sources,analysis,analysesByPath,b
     const cleanBg=String(backgroundNotes||'').trim();
     const plot=cleanBg?`【用户补充人物与背景资料（核对人名与场所请以此为参考）】\n${cleanBg}`:'';
     const prompt=applyTemplatePlaceholders(userPrompt,{plot,subtitles,dramaName,wordCount});
-    const res=await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.model)}:generateContent`,{
+    const data=await require('./usage-ledger.cjs').trackNative(config,async()=>{const res=await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.model)}:generateContent`,{
       method:'POST',
       headers:{'Content-Type':'application/json','X-goog-api-key':config.apiKey},
       body:JSON.stringify({
@@ -255,7 +256,7 @@ async function generateWithGoogleVideo({source,sources,analysis,analysesByPath,b
       signal:AbortSignal.any([signal||new AbortController().signal,AbortSignal.timeout(240000)]),
     });
     if(!res.ok)throw new Error(`模型生成文案失败（HTTP ${res.status}）：${(await res.text()).slice(0,220)}`);
-    const data=await res.json();
+    return res.json();});
     const parts=data?.candidates?.[0]?.content?.parts||[];
     const text=parts.filter(p=>typeof p.text==='string').map(p=>p.text).join('\n').trim();
     if(!text)throw new Error('模型未返回有效文案内容。');
@@ -272,7 +273,7 @@ async function generateWithGoogleVideo({source,sources,analysis,analysesByPath,b
   }
 }
 
-async function generateWithOpenAiFrames({source,sources,analysis,analysesByPath,backgroundNotes='',config,writerConfig,userPrompt,wordCount='',cacheDir,ffmpeg,signal,onProgress,chatImpl=automation.chat,workerImpl=automation.worker,fetchImpl=fetch}){
+async function generateWithOpenAiFrames({source,sources,analysis,analysesByPath,backgroundNotes='',config,writerConfig,userPrompt,wordCount='',cacheDir,ffmpeg,signal,onProgress,indexMode='fine',chatImpl=automation.chat,workerImpl=automation.worker,fetchImpl=fetch}){
   const list=Array.isArray(sources)&&sources.length?sources:[source];
   const indexed=await indexSources({
     source:list[0],
@@ -284,6 +285,7 @@ async function generateWithOpenAiFrames({source,sources,analysis,analysesByPath,
     cacheDir,
     ffmpeg,
     force:false,
+    indexMode,
     signal,
     onProgress:ev=>onProgress?.({...ev,progress:Math.min(0.72,(ev.progress||0)*0.72)}),
     chatImpl,
@@ -351,10 +353,10 @@ async function generateScript(options){
   if(!list.length||!list[0]?.path)throw new Error('请先上传或导入原片。');
   if(!config?.baseUrl||!config?.model)throw new Error('请先在「模型配置」填写服务地址和模型名称。');
   if(!String(userPrompt||'').trim())throw new Error('请先填写或选择一条创作提示词。');
-  if(isGoogleOfficial(config.baseUrl)&&config.apiKey){
+  if(options.indexMode!=='normal'&&isGoogleOfficial(config.baseUrl)&&config.apiKey){
     return generateWithGoogleVideo({...options,sources:list,source:list[0]});
   }
-  return generateWithOpenAiFrames({...options,sources:list,source:list[0]});
+  return generateWithOpenAiFrames({...options,config:compatibleConfig(config),writerConfig:compatibleConfig(options.writerConfig),sources:list,source:list[0]});
 }
 
 async function resolveFingerprint(source){
@@ -437,27 +439,31 @@ async function buildStoryOverview({sources,chaptersText,subtitles,backgroundNote
   return {overview,fromCache:false};
 }
 
-async function indexSource({source,analysis,backgroundNotes='',config,cacheDir,ffmpeg,force=false,signal,onProgress,chatImpl=automation.chat,workerImpl=automation.worker,fetchImpl=fetch}){
+async function indexSource({source,analysis,backgroundNotes='',config,cacheDir,ffmpeg,force=false,signal,onProgress,indexMode='fine',chatImpl=automation.chat,workerImpl=automation.worker,fetchImpl=fetch}){
+  const mode=require('./editing-modes.cjs').indexMode(indexMode);
+  if(mode==='normal')config=compatibleConfig(config);
   if(!source?.path)throw new Error('请先上传或导入原片。');
   if(!config?.baseUrl||!config?.model)throw new Error('请先在「模型配置」填写服务地址和模型名称。');
   await fs.mkdir(cacheDir,{recursive:true});
   const cleanBg=String(backgroundNotes||'').trim();
   const fp=await resolveFingerprint(source);
   const bgHash=cleanBg?crypto.createHash('sha1').update(cleanBg).digest('hex').slice(0,12):'';
-  const cacheKey=crypto.createHash('sha1').update(JSON.stringify([INDEX_VERSION,fp,config.baseUrl,config.model,bgHash])).digest('hex');
+  // Retain the old fine-index cache keys; ordinary sparse-frame indexes are separate.
+  const cacheKey=crypto.createHash('sha1').update(JSON.stringify([INDEX_VERSION,fp,config.baseUrl,config.model,bgHash,...(mode==='normal'?['normal']:[])])).digest('hex');
   const indexFile=path.join(cacheDir,`writer-source-index-${cacheKey}.json`);
   if(!force){
     try{
       const cached=JSON.parse(await fs.readFile(indexFile,'utf8'));
       if(cached?.version===INDEX_VERSION&&Array.isArray(cached.chapters)&&cached.chapters.length){
+        require('./usage-ledger.cjs').cacheHit();
         onProgress?.({progress:1,label:'已加载本地缓存的原片剧情索引'});
-        return {...cached,fromCache:true};
+        return {...cached,indexMode:mode,fromCache:true};
       }
     }catch{}
   }
 
   let result;
-  if(isGoogleOfficial(config.baseUrl)&&config.apiKey){
+  if(mode==='fine'&&isGoogleOfficial(config.baseUrl)&&config.apiKey){
     const liteFile=await prepareLightweightVideo(source,cacheDir,ffmpeg,{signal,onProgress});
     let uploaded=null;
     try{
@@ -467,7 +473,7 @@ async function indexSource({source,analysis,backgroundNotes='',config,cacheDir,f
       const prompt=`请完整观看这部原片（片名：${path.parse(source.name).name}，总时长：${formatClock(source.duration)}），整理精准全片索引：
 1. 先输出【人物角色与关系表】、【核心故事主线与因果链】与【高能爆点/原画钩子清单】；
 2. 再按时间顺序列出全片详细分场索引：每场必须核实真实画面场景地点（例如牢房铁窗审讯 vs 医院病床等，严禁将对白提到的地点当成当前画面所在地点）、出场人物、关键动作、核心道具、无台词动作与重要原话。\n${cleanBg?`补充人物与背景资料：\n${cleanBg}\n`:''}${subtitles?`参考对白时间轴：\n${subtitles}`:''}`;
-      const res=await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.model)}:generateContent`,{
+      const data=await require('./usage-ledger.cjs').trackNative(config,async()=>{const res=await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.model)}:generateContent`,{
         method:'POST',
         headers:{'Content-Type':'application/json','X-goog-api-key':config.apiKey},
         body:JSON.stringify({
@@ -477,7 +483,7 @@ async function indexSource({source,analysis,backgroundNotes='',config,cacheDir,f
         signal:AbortSignal.any([signal||new AbortController().signal,AbortSignal.timeout(240000)]),
       });
       if(!res.ok)throw new Error(`建立视频索引失败（HTTP ${res.status}）：${(await res.text()).slice(0,220)}`);
-      const data=await res.json();
+      return res.json();});
       const parts=data?.candidates?.[0]?.content?.parts||[];
       const text=parts.filter(p=>typeof p.text==='string').map(p=>p.text).join('\n').trim();
       if(!text)throw new Error('模型未返回有效的全片剧情索引。');
@@ -496,7 +502,7 @@ async function indexSource({source,analysis,backgroundNotes='',config,cacheDir,f
         }).catch(()=>{});
       }
     }
-  }else if(await videoChunks.isRealSourceFile(source)&&ffmpeg&&await videoChunks.probeInlineVideoSupport({config,ffmpeg,cacheDir,signal,chatImpl})){
+  }else if(mode==='fine'&&await videoChunks.isRealSourceFile(source)&&ffmpeg&&await videoChunks.probeInlineVideoSupport({config,ffmpeg,cacheDir,signal,chatImpl})){
     const vRes=await videoChunks.indexSourceWithVideoChunks({
       source,
       fingerprint:fp,
@@ -541,7 +547,7 @@ async function indexSource({source,analysis,backgroundNotes='',config,cacheDir,f
       chapters,
     };
   }else{
-    const totalSamples=Math.min(144,Math.max(12,Math.ceil(source.duration/18)));
+    const totalSamples=require('./editing-modes.cjs').samplingPlan(mode,source.duration);
     const batchSize=12;
     const batches=Math.ceil(totalSamples/batchSize);
     const segs=analysis?.segments||[];
@@ -554,6 +560,7 @@ async function indexSource({source,analysis,backgroundNotes='',config,cacheDir,f
         try{
           const saved=JSON.parse(await fs.readFile(chapterFile,'utf8'));
           if(saved&&typeof saved.summary==='string'&&saved.summary.trim()){
+            require('./usage-ledger.cjs').cacheHit();
             done++;
             onProgress?.({progress:0.08+0.82*(done/batches),label:`正在建立原片剧情索引（第 ${done} / ${batches} 章）`});
             return saved;
@@ -634,6 +641,7 @@ async function indexSource({source,analysis,backgroundNotes='',config,cacheDir,f
     };
   }
 
+  result.indexMode=mode;
   const tmpIndex=indexFile+'.tmp';
   await fs.writeFile(tmpIndex,JSON.stringify(result),'utf8');
   await fs.rename(tmpIndex,indexFile);
@@ -641,7 +649,9 @@ async function indexSource({source,analysis,backgroundNotes='',config,cacheDir,f
   return result;
 }
 
-async function indexSources({source,sources,analysis,analysesByPath,backgroundNotes='',config,cacheDir,ffmpeg,force=false,signal,onProgress,chatImpl=automation.chat,workerImpl=automation.worker,fetchImpl=fetch}){
+async function indexSources({source,sources,analysis,analysesByPath,backgroundNotes='',config,cacheDir,ffmpeg,force=false,signal,onProgress,indexMode='fine',chatImpl=automation.chat,workerImpl=automation.worker,fetchImpl=fetch}){
+  const mode=require('./editing-modes.cjs').indexMode(indexMode);
+  if(mode==='normal')config=compatibleConfig(config);
   const list=Array.isArray(sources)&&sources.length?sources:(source?.path?[source]:[]);
   if(!list.length)throw new Error('请先上传或导入原片。');
   const cleanBg=String(backgroundNotes||'').trim();
@@ -658,6 +668,7 @@ async function indexSources({source,sources,analysis,analysesByPath,backgroundNo
       cacheDir,
       ffmpeg,
       force,
+      indexMode:mode,
       signal,
       onProgress:ev=>onProgress?.({
         ...ev,
@@ -691,7 +702,7 @@ async function indexSources({source,sources,analysis,analysesByPath,backgroundNo
       backgroundNotes:cleanBg,
       config,
       cacheDir,
-      cacheKey:combinedFp,
+      cacheKey:mode==='normal'?`${combinedFp}-normal`:combinedFp,
       force,
       signal,
       onProgress:ev=>onProgress?.({...ev,progress:0.9+(ev.progress||0)*0.09}),
@@ -704,6 +715,7 @@ async function indexSources({source,sources,analysis,analysesByPath,backgroundNo
     version:INDEX_VERSION,
     fingerprint:combinedFp,
     mode:results[0].index.mode,
+    indexMode:mode,
     model:config.model,
     createdAt:Date.now(),
     fromCache:results.every(r=>r.index.fromCache===true)&&overviewCached,
@@ -714,6 +726,7 @@ async function indexSources({source,sources,analysis,analysesByPath,backgroundNo
       duration:r.src.duration,
       fingerprint:r.index.fingerprint,
       mode:r.index.mode,
+      indexMode:mode,
       ...(r.index.overview?{overview:r.index.overview}:{}),
       chapters:r.index.chapters,
     })),
